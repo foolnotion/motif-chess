@@ -244,9 +244,9 @@ auto load_metadata_artifact(std::filesystem::path const& path,
 namespace
 {
 
-// Sorted two-way merge; on an equal key the newer record wins.
+// Sorted two-way merge; a newer record cannot resurrect a retired document.
 auto merge_two(std::vector<position_metadata_after_image> const& older, std::vector<position_metadata_after_image> const& newer)
-    -> std::vector<position_metadata_after_image>
+    -> result<std::vector<position_metadata_after_image>>
 {
     auto merged = std::vector<position_metadata_after_image> {};
     merged.reserve(older.size() + newer.size());
@@ -260,6 +260,9 @@ auto merge_two(std::vector<position_metadata_after_image> const& older, std::vec
         } else if (right_key < left_key) {
             merged.push_back(newer[right++]);
         } else {
+            if (older[left].retired && !newer[right].retired) {
+                return corrupt("metadata chain resurrects a retired document");
+            }
             merged.push_back(newer[right++]);
             ++left;
         }
@@ -282,7 +285,11 @@ auto merge_metadata_records(std::span<metadata_artifact const* const> const chro
         if (auto valid = validate_metadata_artifact(*artifact); !valid) {
             return tl::unexpected {valid.error()};
         }
-        merged = merge_two(merged, artifact->records);
+        auto next = merge_two(merged, artifact->records);
+        if (!next) {
+            return tl::unexpected {next.error()};
+        }
+        merged = std::move(*next);
     }
     return merged;
 }

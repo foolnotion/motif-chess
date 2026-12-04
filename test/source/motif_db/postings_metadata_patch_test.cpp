@@ -634,6 +634,51 @@ void require_summary_matches(position_postings const& reader, live_model const& 
 
 }  // namespace
 
+TEST_CASE("metadata chains cannot resurrect retired documents", "[motif-db][pr7][metadata][retired]")
+{
+    constexpr auto other_document = 5;
+    auto checkpoint = sample_artifact(metadata_artifact_kind::checkpoint);
+    checkpoint.records = {retired_image(2)};
+    auto later = sample_artifact();
+    later.from_exclusive_seq = checkpoint.to_inclusive_seq;
+    later.to_inclusive_seq = later.from_exclusive_seq + 1;
+    // Retiring another document keeps the live count unchanged despite the resurrection.
+    later.records = {image(2, 1), retired_image(other_document)};
+    auto const chain = std::array<metadata_artifact const*, 2> {&checkpoint, &later};
+    CHECK_FALSE(merge_metadata_records(chain).has_value());
+    CHECK_FALSE(fold_metadata_chain(test_identity(), checkpoint.from_exclusive_seq, chain).has_value());
+
+    auto repeated = later;
+    repeated.records = {retired_image(2), retired_image(other_document)};
+    auto const valid = std::array<metadata_artifact const*, 2> {&checkpoint, &repeated};
+    auto const folded = fold_metadata_chain(test_identity(), checkpoint.from_exclusive_seq, valid);
+    REQUIRE(folded.has_value());
+    CHECK(folded->records == repeated.records);
+
+    later.from_exclusive_seq = folded->to_inclusive_seq;
+    later.to_inclusive_seq = later.from_exclusive_seq + 1;
+    auto const after_fold = std::array<metadata_artifact const*, 2> {&*folded, &later};
+    CHECK_FALSE(merge_metadata_records(after_fold).has_value());
+    CHECK_FALSE(fold_metadata_chain(test_identity(), checkpoint.from_exclusive_seq, after_fold).has_value());
+}
+
+TEST_CASE("metadata overlays cannot resurrect retired documents or partially apply", "[motif-db][pr7][metadata][retired]")
+{
+    constexpr auto fixture_id = 305;
+    postings_fixture fixture {fixture_id};
+    auto& reader = motif_test::require_value(fixture.reader);
+    REQUIRE(reader.apply_metadata_overlay(std::vector {retired_image(2)}).has_value());
+    auto const count = reader.indexed_game_count();
+    auto const first = reader.metadata_for(game_id {1});
+    REQUIRE(first.has_value());
+
+    CHECK_FALSE(reader.apply_metadata_overlay(std::vector {image(1, -1, 42), image(2, 1), retired_image(5)}).has_value());
+    CHECK(reader.indexed_game_count() == count);
+    CHECK(reader.metadata_for(game_id {1}) == first);
+    CHECK_FALSE(reader.metadata_for(game_id {2}).has_value());
+    CHECK(reader.metadata_for(game_id {5}).has_value());
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
 TEST_CASE("retired documents vanish from every reader, pages stay bounded and summaries follow the retired set",
           "[motif-db][pr7][metadata][retired]")

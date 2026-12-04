@@ -39,10 +39,10 @@ namespace motif::db
 //
 // A record with the retired flag is the tombstone of a removed game: the
 // document stays in the immutable segment but is invisible to every query. It
-// is canonical only with result code 1 (draw) and no ratings, and no later
-// record may follow it for the same document (a removed game never comes back;
-// game ids are never reused). Readers of format version 1 that predate the flag
-// reject the unknown bit, so such a chain is never half-applied.
+// is canonical only with result code 1 (draw) and no ratings. A later live
+// after-image for the same document is invalid (a removed game never comes
+// back; game ids are never reused). Readers of format version 1 that predate
+// the flag reject the unknown bit, so such a chain is never half-applied.
 inline constexpr std::uint64_t metadata_record_bytes = 18;
 inline constexpr std::uint64_t metadata_artifact_max_encoded_bytes = std::uint64_t {64} << 20U;
 
@@ -98,7 +98,8 @@ struct metadata_artifact_expectation
                                           metadata_artifact_expectation const& expected) -> result<metadata_artifact>;
 
 // Last write wins per (id, revision) across artifacts given in chronological
-// order (checkpoint first); the result is sorted and unique. Streaming sorted
+// order (checkpoint first), except that retirement is permanent; a later live
+// after-image is rejected. The result is sorted and unique. Streaming sorted
 // merge: no hash map, scratch bounded by the output.
 [[nodiscard]] auto merge_metadata_records(std::span<metadata_artifact const* const> chronological)
     -> result<std::vector<position_metadata_after_image>>;

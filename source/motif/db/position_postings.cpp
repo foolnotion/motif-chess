@@ -2371,17 +2371,16 @@ auto position_postings::apply_metadata_overlay(std::span<position_metadata_after
         if (cursor == metadata_.end() || cursor->id != image.id) {
             return tl::unexpected {error {error_code::io_failure, "metadata after-image names an unknown document"}};
         }
+        if (cursor->retired && !image.retired) {
+            return tl::unexpected {error {error_code::io_failure, "metadata after-image resurrects a retired document"}};
+        }
         slots.push_back(static_cast<std::size_t>(cursor - metadata_.begin()));
     }
     for (std::size_t index = 0; index < sorted_records.size(); ++index) {
         auto& slot = metadata_[slots[index]];
         auto const& image = sorted_records[index];
-        if (slot.retired != image.retired) {
-            if (image.retired) {
-                ++retired_count_;
-            } else {
-                --retired_count_;
-            }
+        if (!slot.retired && image.retired) {
+            ++retired_count_;
         }
         slot.result = image.result;
         slot.white_elo = image.white_elo;
