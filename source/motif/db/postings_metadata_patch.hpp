@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -44,7 +45,20 @@ namespace motif::db
 // back; game ids are never reused). Readers of format version 1 that predate
 // the flag reject the unknown bit, so such a chain is never half-applied.
 inline constexpr std::uint64_t metadata_record_bytes = 18;
-inline constexpr std::uint64_t metadata_artifact_max_encoded_bytes = std::uint64_t {64} << 20U;
+// magic (8) + version (4) + header length (4) + semantics (4) + bundle (16) + from (8) + to (8) + kind (4) + count (8).
+inline constexpr std::uint64_t metadata_header_bytes = 64;
+
+// Exact encoded size of an artifact holding `record_count` records, or nullopt
+// when the arithmetic overflows 64 bits. Used to bound a load before it reads
+// or allocates anything.
+[[nodiscard]] constexpr auto metadata_encoded_bytes_for(std::uint64_t const record_count) noexcept -> std::optional<std::uint64_t>
+{
+    constexpr auto max_value = std::numeric_limits<std::uint64_t>::max();
+    if (record_count > (max_value - metadata_header_bytes) / metadata_record_bytes) {
+        return std::nullopt;
+    }
+    return metadata_header_bytes + (record_count * metadata_record_bytes);
+}
 
 enum class metadata_artifact_kind : std::uint8_t
 {
@@ -78,21 +92,30 @@ struct metadata_artifact
 [[nodiscard]] auto validate_metadata_artifact(metadata_artifact const& artifact) -> result<void>;
 [[nodiscard]] auto encode_metadata_artifact(metadata_artifact const& artifact) -> result<std::string>;
 
+// `max_records` is the caller's upper bound on the record count (for a run, the
+// edit batch's documents; for a checkpoint, the segment's game count). It is
+// the only size bound: there is no fixed byte cap. Zero admits only an empty
+// artifact, so a caller that forgets to set it fails closed.
 struct metadata_artifact_expectation
 {
     metadata_artifact_identity identity;
     metadata_artifact_kind kind {metadata_artifact_kind::run};
     std::uint64_t from_exclusive_seq {};
     std::uint64_t to_inclusive_seq {};
+    std::uint64_t max_records {};
 };
 
-// Strict decode: the record count is checked against the bytes present before
-// any allocation; bad flags/results/ids/revisions, unordered or duplicate
-// keys, identity/kind/interval disagreement, truncation and trailing bytes are
-// all io_failure.
+// Strict decode: the byte size and the header's record count are checked
+// against `expected.max_records` and the bytes present (checked arithmetic)
+// before any allocation; bad flags/results/ids/revisions, unordered or
+// duplicate keys, identity/kind/interval disagreement, truncation and trailing
+// bytes are all io_failure. A `max_records` whose byte bound overflows 64 bits
+// is invalid_argument.
 [[nodiscard]] auto decode_metadata_artifact(std::string_view bytes, metadata_artifact_expectation const& expected)
     -> result<metadata_artifact>;
 [[nodiscard]] auto write_metadata_artifact(std::filesystem::path const& path, metadata_artifact const& artifact) -> result<void>;
+// The file size is checked against the descriptor and the `max_records` bound
+// before the file is read.
 [[nodiscard]] auto load_metadata_artifact(std::filesystem::path const& path,
                                           artifact_descriptor const& descriptor,
                                           metadata_artifact_expectation const& expected) -> result<metadata_artifact>;

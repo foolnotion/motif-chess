@@ -98,8 +98,13 @@ auto encode_metadata_artifact(metadata_artifact const& artifact) -> result<std::
     append_fixed_le(tail, static_cast<std::uint32_t>(artifact.kind));
     append_fixed_le(tail, static_cast<std::uint64_t>(artifact.records.size()));
 
+    // Checked: a count whose byte size overflows cannot be encoded.
+    auto const total_bytes = metadata_encoded_bytes_for(artifact.records.size());
     auto out = std::string {};
-    out.reserve(fixed_prefix_bytes + tail.size() + (artifact.records.size() * metadata_record_bytes));
+    if (!total_bytes || *total_bytes > out.max_size()) {
+        return corrupt("metadata artifact is too large to encode");
+    }
+    out.reserve(static_cast<std::size_t>(*total_bytes));
     out.append(metadata_magic);
     append_fixed_le(out, postings_metadata_format_version);
     append_fixed_le(out, static_cast<std::uint32_t>(fixed_prefix_bytes + tail.size()));
@@ -122,8 +127,8 @@ auto encode_metadata_artifact(metadata_artifact const& artifact) -> result<std::
         append_fixed_le(out, static_cast<std::uint16_t>(record.white_elo.value_or(0)));
         append_fixed_le(out, static_cast<std::uint16_t>(record.black_elo.value_or(0)));
     }
-    if (out.size() > metadata_artifact_max_encoded_bytes) {
-        return corrupt("metadata artifact exceeds the encoded size limit");
+    if (out.size() != *total_bytes) {
+        return corrupt("metadata artifact header size disagrees with the format");
     }
     return out;
 }
@@ -131,8 +136,13 @@ auto encode_metadata_artifact(metadata_artifact const& artifact) -> result<std::
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- one strict, sequential parse of an untrusted file.
 auto decode_metadata_artifact(std::string_view const bytes, metadata_artifact_expectation const& expected) -> result<metadata_artifact>
 {
-    if (bytes.size() > metadata_artifact_max_encoded_bytes) {
-        return corrupt("metadata artifact exceeds the encoded size limit");
+    // The caller's record bound caps the byte size before anything is parsed or allocated.
+    auto const max_bytes = metadata_encoded_bytes_for(expected.max_records);
+    if (!max_bytes) {
+        return tl::unexpected {error {error_code::invalid_argument, "metadata record bound overflows"}};
+    }
+    if (bytes.size() > *max_bytes) {
+        return corrupt("metadata artifact exceeds the expected record bound");
     }
     auto reader = byte_reader {bytes};
     auto const magic_bytes = reader.read_bytes(metadata_magic.size());
@@ -169,7 +179,10 @@ auto decode_metadata_artifact(std::string_view const bytes, metadata_artifact_ex
     if (artifact.from_exclusive_seq != expected.from_exclusive_seq || artifact.to_inclusive_seq != expected.to_inclusive_seq) {
         return corrupt("metadata header interval disagrees with its descriptor");
     }
-    // The records are the whole remainder, exactly: check before allocating.
+    // The records are the whole remainder, exactly: check the bound and the size before allocating.
+    if (*record_count > expected.max_records) {
+        return corrupt("metadata record count exceeds the expected bound");
+    }
     if (*record_count > reader.remaining() / metadata_record_bytes || reader.remaining() != *record_count * metadata_record_bytes) {
         return corrupt("metadata record count disagrees with the file size");
     }
@@ -225,16 +238,30 @@ auto load_metadata_artifact(std::filesystem::path const& path,
                             artifact_descriptor const& descriptor,
                             metadata_artifact_expectation const& expected) -> result<metadata_artifact>
 {
+    auto const max_bytes = metadata_encoded_bytes_for(expected.max_records);
+    if (!max_bytes) {
+        return tl::unexpected {error {error_code::invalid_argument, "metadata record bound overflows"}};
+    }
     std::error_code size_error;
     auto const size = std::filesystem::file_size(path, size_error);
-    if (size_error || size != descriptor.size_bytes || size > metadata_artifact_max_encoded_bytes) {
+    if (size_error || size != descriptor.size_bytes) {
         return corrupt("metadata artifact size disagrees with its descriptor");
+    }
+    if (size > *max_bytes) {
+        return corrupt("metadata artifact exceeds the expected record bound");
     }
     std::ifstream input {path, std::ios::binary};
     if (!input) {
         return corrupt("cannot open metadata artifact");
     }
-    auto bytes = std::string {std::istreambuf_iterator<char> {input}, std::istreambuf_iterator<char> {}};
+    auto bytes = std::string(static_cast<std::size_t>(size), '\0');
+    input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (std::cmp_not_equal(input.gcount(), size)) {
+        return corrupt("metadata artifact read failed");
+    }
+    if (input.peek() != std::ifstream::traits_type::eof()) {
+        return corrupt("metadata artifact grew while loading");
+    }
     if (bytes.size() != size || fnv1a64(bytes) != descriptor.checksum) {
         return corrupt("metadata artifact checksum disagrees with its descriptor");
     }

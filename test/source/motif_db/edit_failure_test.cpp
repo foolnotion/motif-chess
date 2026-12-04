@@ -810,7 +810,8 @@ auto metadata_checkpoint_records(edit_bundle& env) -> std::size_t
             .identity = {.bundle_id = bundle_identity_of(env.manager->manifest()), .index_semantics = index_semantics_version},
             .kind = metadata_artifact_kind::checkpoint,
             .from_exclusive_seq = member.from_exclusive_seq,
-            .to_inclusive_seq = member.to_inclusive_seq});
+            .to_inclusive_seq = member.to_inclusive_seq,
+            .max_records = env.manager->manifest().postings()->document_count});
     REQUIRE(artifact.has_value());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     return artifact->records.size();

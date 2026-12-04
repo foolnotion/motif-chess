@@ -1783,7 +1783,8 @@ auto load_metadata_overlay(std::filesystem::path const& dir,
                                                metadata_artifact_expectation {.identity = identity,
                                                                               .kind = kind,
                                                                               .from_exclusive_seq = descriptor.from_exclusive_seq,
-                                                                              .to_inclusive_seq = descriptor.to_inclusive_seq});
+                                                                              .to_inclusive_seq = descriptor.to_inclusive_seq,
+                                                                              .max_records = segment.document_count});
         if (!artifact) {
             return tl::unexpected {artifact.error()};
         }
@@ -2487,6 +2488,12 @@ auto database_manager::repair_metadata_chain(position_postings baseline) -> resu
     while (cursor < baseline_images.size()) {
         retire_baseline_document(cursor++);
     }
+    if (auto applied = baseline.apply_metadata_overlay(overrides); !applied) {
+        return tl::unexpected {applied.error()};
+    }
+    if (baseline.indexed_game_count() != manifest_.canonical_game_count) {
+        return tl::unexpected {error {error_code::io_failure, "canonical game count differs from the published snapshot"}};
+    }
 
     auto artifact = metadata_artifact {.identity = {.bundle_id = *bundle_id, .index_semantics = index_semantics_version},
                                        .kind = metadata_artifact_kind::checkpoint,
@@ -2506,10 +2513,6 @@ auto database_manager::repair_metadata_chain(position_postings baseline) -> resu
     if (!descriptor) {
         discard_derived_artifact(*staged);
         return tl::unexpected {descriptor.error()};
-    }
-    if (auto applied = baseline.apply_metadata_overlay(overrides); !applied) {
-        discard_derived_artifact(*staged);
-        return tl::unexpected {applied.error()};
     }
     auto payload = manifest_.payload;
     payload.metadata = postings_metadata_chain {.checkpoint = patch_run_descriptor {.artifact = std::move(*descriptor),
@@ -2652,7 +2655,8 @@ auto database_manager::rebuild_position_postings(position_postings_build_metrics
                                                  .max_content_revision = 1});
     // An already-usable composite tree (checkpoint, runs and covered sequence) is
     // preserved untouched; anything else is cleared.
-    auto const keep_tree = composite_tree_.has_value() && payload.tree && payload.tree->covered_mutation_seq == gate->mutation_seq;
+    auto const keep_tree = composite_tree_.has_value() && payload.tree && payload.tree->covered_mutation_seq == gate->mutation_seq
+        && composite_tree_->source_game_count() == gate->game_count;
     if (!keep_tree) {
         payload.tree.reset();
     }
@@ -2830,7 +2834,8 @@ auto metadata_chain_usage(postings_metadata_chain const& chain) -> patch_chain_u
 // each verified against its descriptor, for a fold.
 auto load_metadata_chain_artifacts(std::filesystem::path const& dir,
                                    postings_metadata_chain const& chain,
-                                   metadata_artifact_identity const& identity) -> result<std::vector<metadata_artifact>>
+                                   metadata_artifact_identity const& identity,
+                                   std::uint64_t const max_records) -> result<std::vector<metadata_artifact>>
 {
     auto loaded = std::vector<metadata_artifact> {};
     loaded.reserve(chain.runs.size() + 1U);
@@ -2841,7 +2846,8 @@ auto load_metadata_chain_artifacts(std::filesystem::path const& dir,
                                                metadata_artifact_expectation {.identity = identity,
                                                                               .kind = kind,
                                                                               .from_exclusive_seq = member.from_exclusive_seq,
-                                                                              .to_inclusive_seq = member.to_inclusive_seq});
+                                                                              .to_inclusive_seq = member.to_inclusive_seq,
+                                                                              .max_records = max_records});
         if (!artifact) {
             return tl::unexpected {artifact.error()};
         }
@@ -3297,7 +3303,8 @@ auto database_manager::stage_patch_metadata(indexed_patch_context& ctx) -> resul
         return {};
     }
 
-    auto chain = load_metadata_chain_artifacts(dir_, manifest_.payload.metadata, ctx.metadata_identity);
+    auto chain =
+        load_metadata_chain_artifacts(dir_, manifest_.payload.metadata, ctx.metadata_identity, manifest_.postings()->document_count);
     if (!chain) {
         return tl::unexpected {chain.error()};
     }
@@ -3630,11 +3637,8 @@ auto database_manager::query_unfiltered_opening_stats(zobrist_hash const hash) c
         return exact_postings();
     }
     auto const& tree = *composite_tree_;
-    // The merged tree answers. Its extrema stay exact through every retraction this manager
-    // publishes (a removal carries the exact extrema of the remaining games), but a chain may
-    // also hold an older retraction run that merely invalidated them; a node such an edge sits
-    // in cannot be presented, and only then do exact postings answer instead. Any other tree
-    // failure is an inconsistent index and is reported, not papered over with a replay.
+    // The tree is optional: if its query fails, replay the exact live postings.
+    // Errors from the postings fallback are still returned to the caller.
     auto const from_tree = [&]() -> result<std::vector<opening_stat_agg_row>>
     {
         auto resolver = tree_child_frequency_resolver {};
@@ -3652,14 +3656,7 @@ auto database_manager::query_unfiltered_opening_stats(zobrist_hash const hash) c
         if (rows) {
             return rows;
         }
-        auto const node = tree.query_raw_node(hash);
-        if (node && node->has_value()
-            && std::ranges::any_of((*node)->edges,
-                                   [](raw_edge const& edge) -> bool { return !edge.min_root_ply_valid || !edge.sample_bounds_valid; }))
-        {
-            return exact_postings();
-        }
-        return rows;
+        return exact_postings();
     };
     // A complete node (currently only the canonical starting position, see
     // opening_tree_index.cpp's format_version v5 comment) was aggregated from

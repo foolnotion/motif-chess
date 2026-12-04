@@ -78,12 +78,28 @@ auto sample_artifact(metadata_artifact_kind const kind = metadata_artifact_kind:
                               .encoded_bytes = 0};
 }
 
-auto expectation_of(metadata_artifact const& artifact) -> metadata_artifact_expectation
+// The bound defaults to the artifact's own record count, the tightest legitimate caller.
+auto expectation_of(metadata_artifact const& artifact, std::optional<std::uint64_t> const max_records = std::nullopt)
+    -> metadata_artifact_expectation
 {
     return metadata_artifact_expectation {.identity = artifact.identity,
                                           .kind = artifact.kind,
                                           .from_exclusive_seq = artifact.from_exclusive_seq,
-                                          .to_inclusive_seq = artifact.to_inclusive_seq};
+                                          .to_inclusive_seq = artifact.to_inclusive_seq,
+                                          .max_records = max_records.value_or(static_cast<std::uint64_t>(artifact.records.size()))};
+}
+
+// `count` ascending live records with ids 1..count.
+auto artifact_with_records(std::size_t const count, metadata_artifact_kind const kind = metadata_artifact_kind::checkpoint)
+    -> metadata_artifact
+{
+    auto artifact = sample_artifact(kind);
+    artifact.records.clear();
+    artifact.records.reserve(count);
+    for (auto id = std::uint32_t {1}; id <= count; ++id) {
+        artifact.records.push_back(image(id, static_cast<std::int8_t>(static_cast<int>(id % 3U) - 1)));
+    }
+    return artifact;
 }
 
 // The documented byte layout, written independently and without validation.
@@ -274,6 +290,125 @@ TEST_CASE("loading a metadata artifact verifies its descriptor", "[motif-db][pr6
     wrong.size_bytes -= 1;
     CHECK_FALSE(load_metadata_artifact(path, wrong, expectation_of(artifact)).has_value());
     CHECK_FALSE(load_metadata_artifact(dir.path / "absent", descriptor, expectation_of(artifact)).has_value());
+}
+
+TEST_CASE("the metadata encoded-size bound is exact and overflow-checked", "[motif-db][metadata][bound]")
+{
+    CHECK(metadata_header_bytes == 64U);
+    CHECK(metadata_encoded_bytes_for(0) == 64U);
+    CHECK(metadata_encoded_bytes_for(1) == 82U);
+    CHECK(encode_metadata_artifact(artifact_with_records(0))->size() == metadata_header_bytes);
+
+    constexpr auto max_value = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto largest = (max_value - metadata_header_bytes) / metadata_record_bytes;
+    REQUIRE(metadata_encoded_bytes_for(largest).has_value());
+    CHECK(metadata_encoded_bytes_for(largest).value_or(0) > largest);
+    CHECK_FALSE(metadata_encoded_bytes_for(largest + 1).has_value());
+    CHECK_FALSE(metadata_encoded_bytes_for(max_value).has_value());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
+TEST_CASE("decoding a metadata artifact honors the per-expectation record bound", "[motif-db][metadata][bound]")
+{
+    auto const artifact = sample_artifact();
+    auto const bytes = *encode_metadata_artifact(artifact);
+    auto const count = static_cast<std::uint64_t>(artifact.records.size());
+
+    CHECK(decode_metadata_artifact(bytes, expectation_of(artifact, count)).has_value());
+    CHECK(decode_metadata_artifact(bytes, expectation_of(artifact, count + 100)).has_value());
+    // One record under the bound rejects an otherwise valid artifact, with no regard to a byte cap.
+    CHECK_FALSE(decode_metadata_artifact(bytes, expectation_of(artifact, count - 1)).has_value());
+    CHECK_FALSE(decode_metadata_artifact(bytes, expectation_of(artifact, 0)).has_value());
+    // The default-constructed expectation field is zero: only an empty artifact passes.
+    auto zero_bound = expectation_of(artifact);
+    zero_bound.max_records = 0;
+    CHECK_FALSE(decode_metadata_artifact(bytes, zero_bound).has_value());
+    auto empty = artifact;
+    empty.records.clear();
+    zero_bound = expectation_of(empty);
+    CHECK(decode_metadata_artifact(*encode_metadata_artifact(empty), zero_bound).has_value());
+
+    // Oversized header: it claims more records than the bound (and than the bytes present).
+    auto const header_only = reference_encode(empty, 1'000'000);
+    CHECK_FALSE(decode_metadata_artifact(header_only, expectation_of(artifact, count)).has_value());
+    // Claims within the bound but not backed by bytes are still refused, before any allocation.
+    CHECK_FALSE(decode_metadata_artifact(header_only, expectation_of(artifact, 2'000'000)).has_value());
+    // Within the bound by count, but the byte total disagrees (one extra record's worth of bytes).
+    CHECK_FALSE(decode_metadata_artifact(reference_encode(artifact, count - 1), expectation_of(artifact, count)).has_value());
+
+    // The largest representable bound and a count whose 18x product wraps 64 bits are refused, not wrapped.
+    constexpr auto max_value = std::numeric_limits<std::uint64_t>::max();
+    constexpr auto largest = (max_value - metadata_header_bytes) / metadata_record_bytes;
+    constexpr auto wrapping_count = (std::uint64_t {1} << 63U) + 1U;  // wrapping_count * 18 == 18 (mod 2^64)
+    auto const wrapped = reference_encode(empty, wrapping_count);
+    CHECK_FALSE(decode_metadata_artifact(wrapped, expectation_of(empty, largest)).has_value());
+    auto one_record = artifact;
+    one_record.records.resize(1);
+    CHECK_FALSE(decode_metadata_artifact(reference_encode(one_record, wrapping_count), expectation_of(one_record, largest)).has_value());
+    CHECK_FALSE(decode_metadata_artifact(reference_encode(empty, max_value), expectation_of(empty, largest)).has_value());
+
+    // A bound whose byte size overflows is a caller error, not a silently unbounded decode.
+    auto const overflowed = decode_metadata_artifact(bytes, expectation_of(artifact, largest + 1));
+    REQUIRE_FALSE(overflowed.has_value());
+    CHECK(overflowed.error().code == error_code::invalid_argument);
+}
+
+TEST_CASE("a metadata checkpoint larger than 64 MiB encodes and decodes under a sufficient bound", "[motif-db][metadata][bound]")
+{
+    // 64 MiB / 18 B = 3'728'270 records; this checkpoint exceeds the former fixed cap.
+    constexpr auto records = std::size_t {3'800'000};
+    auto const artifact = artifact_with_records(records);
+    auto const encoded = encode_metadata_artifact(artifact);
+    REQUIRE(encoded.has_value());
+    CHECK(encoded->size() == metadata_header_bytes + (records * metadata_record_bytes));
+    CHECK(encoded->size() > (std::size_t {64} << 20U));
+
+    auto const decoded = decode_metadata_artifact(*encoded, expectation_of(artifact));
+    REQUIRE(decoded.has_value());
+    CHECK(decoded->records.size() == records);
+    CHECK(decoded->records.front() == artifact.records.front());
+    CHECK(decoded->records.back() == artifact.records.back());
+    // The same bytes are refused once the caller's bound is below the record count.
+    CHECK_FALSE(decode_metadata_artifact(*encoded, expectation_of(artifact, records - 1)).has_value());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
+TEST_CASE("loading a metadata artifact is bounded by max_records before the file is read", "[motif-db][metadata][bound]")
+{
+    temp_dir const dir {"metadata-load-bound"};
+    auto const artifact = sample_artifact();
+    auto const path = dir.path / "positions.metadata.fedcba9876543210fedcba9876543210";
+    REQUIRE(write_metadata_artifact(path, artifact).has_value());
+    auto const bytes = *encode_metadata_artifact(artifact);
+    auto const descriptor = artifact_descriptor {.id = "fedcba9876543210fedcba9876543210",
+                                                 .filename = path.filename().string(),
+                                                 .format = std::string {postings_metadata_format_name},
+                                                 .format_version = postings_metadata_format_version,
+                                                 .size_bytes = bytes.size(),
+                                                 .checksum = fnv1a64(bytes)};
+    auto const count = static_cast<std::uint64_t>(artifact.records.size());
+    CHECK(load_metadata_artifact(path, descriptor, expectation_of(artifact, count)).has_value());
+    // The descriptor and checksum are valid; only the bound refuses the file.
+    CHECK_FALSE(load_metadata_artifact(path, descriptor, expectation_of(artifact, count - 1)).has_value());
+    CHECK_FALSE(load_metadata_artifact(path, descriptor, expectation_of(artifact, 0)).has_value());
+
+    constexpr auto largest = (std::numeric_limits<std::uint64_t>::max() - metadata_header_bytes) / metadata_record_bytes;
+    auto const overflowed = load_metadata_artifact(path, descriptor, expectation_of(artifact, largest + 1));
+    REQUIRE_FALSE(overflowed.has_value());
+    CHECK(overflowed.error().code == error_code::invalid_argument);
+
+    // A file larger than the bound is refused even when a descriptor claims its true size and checksum.
+    auto padded = bytes + std::string(static_cast<std::size_t>(metadata_record_bytes), '\x00');
+    auto const padded_path = dir.path / "positions.metadata.padded";
+    {
+        std::ofstream out {padded_path, std::ios::binary | std::ios::trunc};
+        out.write(padded.data(), static_cast<std::streamsize>(padded.size()));
+    }
+    auto padded_descriptor = descriptor;
+    padded_descriptor.size_bytes = padded.size();
+    padded_descriptor.checksum = fnv1a64(padded);
+    CHECK_FALSE(load_metadata_artifact(padded_path, padded_descriptor, expectation_of(artifact, count)).has_value());
+    CHECK_FALSE(load_metadata_artifact(padded_path, padded_descriptor, expectation_of(artifact, count + 1)).has_value());  // trailing bytes
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.

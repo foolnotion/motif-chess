@@ -347,7 +347,8 @@ struct harness
                                                    metadata_artifact_expectation {.identity = metadata_identity,
                                                                                   .kind = kind,
                                                                                   .from_exclusive_seq = member.from_exclusive_seq,
-                                                                                  .to_inclusive_seq = member.to_inclusive_seq});
+                                                                                  .to_inclusive_seq = member.to_inclusive_seq,
+                                                                                  .max_records = segment->document_count});
             REQUIRE(artifact.has_value());
             loaded.push_back(std::move(*artifact));
         };
@@ -670,6 +671,21 @@ TEST_CASE("a retraction run that invalidated extrema is answered from exact post
     }
 }
 
+TEST_CASE("opening stats fall back to postings when the live tree becomes unreadable", "[motif-db][pr6a][composite][corruption]")
+{
+    constexpr auto seed = 532U;
+    auto env = patched_bundle_with_runs(seed);
+    auto const hash = zobrist_hash {motif_test::start_hash()};
+    auto const expected = env->manager->query_unfiltered_opening_stats(hash);
+    REQUIRE(expected.has_value());
+    auto const* tree = env->manager->manifest().tree();
+    REQUIRE(tree != nullptr);
+    std::filesystem::resize_file(env->bundle / tree->checkpoint.filename, 0);
+    auto const actual = env->manager->query_unfiltered_opening_stats(hash);
+    REQUIRE(actual.has_value());
+    CHECK(rows_equal(*actual, *expected));
+}
+
 TEST_CASE("a flipped byte in a tree run (checksum mismatch) disables the whole composite tree", "[motif-db][pr6a][composite][corruption]")
 {
     constexpr auto seed = 501U;
@@ -816,6 +832,36 @@ TEST_CASE("a metadata chain that cannot be repaired cheaply falls back to a post
         REQUIRE(dist.has_value());
         REQUIRE(distribution_equal(*dist, oracle_distribution(env->corpus, hash, bucket_width)));
     }
+}
+
+TEST_CASE("metadata repair rebuilds when canonical count disagrees with the snapshot", "[motif-db][pr6a][composite][corruption]")
+{
+    constexpr auto seed = 522U;
+    auto env = patched_bundle_with_runs(seed);
+    auto const sequence = env->sequence();
+    auto const victim = env->bundle / env->manager->manifest().payload.metadata.runs[0].artifact.filename;
+    auto const expected_count = env->manager->manifest().canonical_game_count - 1U;
+    env->manager.reset();
+    constexpr auto bytes_from_end = 5U;
+    flip_byte(victim, std::filesystem::file_size(victim) - bytes_from_end);
+    {
+        auto const connection = sql_connection {env->bundle / "games.db"};
+        connection.exec("DELETE FROM game WHERE id = 1;");
+    }
+    env->reopen();
+    auto const status = env->manager->derived_index_status();
+    REQUIRE(status.has_value());
+    CHECK(status->postings_usable);
+    CHECK_FALSE(status->tree_usable);
+    CHECK(status->mutation_seq == sequence);
+    CHECK(env->manager->manifest().canonical_game_count == expected_count);
+    CHECK(env->manager->manifest().payload.metadata.empty());
+    CHECK(env->manager->manifest().tree() == nullptr);
+    auto const generation = env->manager->manifest().publication_generation;
+    auto const payload = env->manager->manifest().payload_json;
+    env->reopen();
+    CHECK(env->manager->manifest().publication_generation == generation);
+    CHECK(env->manager->manifest().payload_json == payload);
 }
 
 // ── Authoritative payload, v1 compatibility, GC ──────────────────────────────
