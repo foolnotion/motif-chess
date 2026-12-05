@@ -18,6 +18,7 @@
 #include "motif/db/opening_tree_composite.hpp"
 #include "motif/db/opening_tree_index.hpp"
 #include "motif/db/position_postings.hpp"
+#include "motif/db/postings_segment_set.hpp"
 #include "motif/db/resource_governor.hpp"
 #include "motif/db/types.hpp"
 
@@ -54,14 +55,10 @@ enum class artifact_kind : std::uint8_t;
 //
 // Publication order is build -> fsync -> rename -> fsync directory -> SQLite
 // COMMIT (FULL synchronous) -> install in memory -> manifest.json mirror. The
-// COMMIT is the only publication point. A result or rating correction
-// (patch_game_metadata) and a game removal (remove_game) are the mutations that
-// keep the indexes valid: the canonical write, its single sequence advance and
-// the new snapshot row (with a metadata after-image run -- a tombstone for a
-// removal -- and, when a tree exists, a signed tree-delta run) share that one
-// COMMIT. Insert and dedup still invalidate the indexes until the next rebuild
-// (PR 8 makes insert incremental); metadata the indexes do not embed does not
-// invalidate them.
+// COMMIT is the only publication point. Insertions, result and rating corrections,
+// and removals publish their canonical changes and derived state in the same
+// transaction. Deduplication through the bulk writer invalidates the indexes
+// until a rebuild; metadata the indexes do not embed does not invalidate them.
 //
 // A bundle from before postings existed (games.db plus a legacy
 // positions.duckdb and no postings) is a one-release migration case: open()
@@ -165,9 +162,18 @@ class database_manager
     // the mutation sequence itself, so none can leave a stale snapshot usable.
     [[nodiscard]] auto store() const noexcept -> game_store const&;
 
-    // Insert a game. The mutation sequence advances in the same SQLite
-    // transaction as the row.
+    // With current indexes, atomically insert and publish the game's position
+    // and tree contributions. With stale indexes, insert canonically and leave
+    // them stale until rebuild. Inside an existing canonical transaction, join
+    // that transaction without publishing; its owner must commit or roll back.
+    // A duplicate returns error_code::duplicate without changing the snapshot.
     auto insert_game(game const& src_game) -> result<game_id>;
+    // Atomically append accepted games; duplicate inputs have no id. A stale
+    // baseline takes the canonical-only path; an open transaction is rejected.
+    auto append_games(std::span<game const> games) -> result<std::vector<std::optional<game_id>>>;
+
+    // Merge one adjacent window of postings segments without replaying games.
+    auto compact_position_postings() -> result<void>;
 
     // Access the SQLite bulk writer used by import and other batched writes.
     // This is the same object game_store and insert_game() write through (one
@@ -413,7 +419,7 @@ class database_manager
     // artifacts of this snapshot that passed size/checksum/structure checks.
     db_manifest manifest_;
     std::filesystem::path dir_;
-    std::optional<position_postings> position_postings_;
+    std::optional<postings_segment_set> position_postings_;
     std::optional<composite_opening_tree> composite_tree_;
     // True for instances created by create_scratch(): dir_ points at a
     // private temporary directory that close() removes entirely, rather
@@ -479,9 +485,9 @@ class database_manager
     // reader is dropped when the new snapshot carries no tree. An edit's
     // verified metadata slot is assigned into the postings reader.
     void install_snapshot(db_manifest next,
-                          std::optional<position_postings> postings,
+                          std::optional<postings_segment_set> postings,
                           std::optional<composite_opening_tree> tree,
-                          position_metadata_slot const* metadata_slot = nullptr) noexcept;
+                          postings_segment_slot const* metadata_slot = nullptr) noexcept;
     // Rewrites manifest.json from manifest_. Failure is a cache-repair issue.
     void mirror_manifest() noexcept;
     // Deletes owned-pattern artifact files the installed snapshot no longer
@@ -500,7 +506,7 @@ class database_manager
         // reader (embedded metadata only) is kept for the narrow repair, and
         // postings are NOT installed.
         bool metadata_chain_invalid {false};
-        std::optional<position_postings> baseline;
+        std::optional<postings_segment_set> baseline;
     };
 
     // Loads and verifies the installed snapshot's artifacts into readers.
@@ -526,7 +532,7 @@ class database_manager
     struct prepared_edit
     {
         canonical_edit_steps steps;
-        position_metadata_slot slot;
+        postings_segment_slot slot;
         // Change of the canonical game count the edit makes (-1 for a removal):
         // the snapshot row stamps the count AFTER the edit.
         std::int64_t game_count_delta {0};
@@ -536,7 +542,7 @@ class database_manager
     // verified) or loaded from the final artifact names after they are renamed.
     struct prepared_readers
     {
-        std::optional<position_postings> postings;
+        std::optional<postings_segment_set> postings;
         std::optional<composite_opening_tree> tree;
         bool load_from_disk {false};
         // Runs after the staged files have their final names and the directory
@@ -571,7 +577,7 @@ class database_manager
     auto recover_derived_state(std::uint64_t current_mutation_seq, std::filesystem::path const& manifest_path) -> result<void>;
     // The installed postings reader once coverage proved it usable; io_failure
     // when stale or unbuilt. Caller must hold generation_mutex_.
-    [[nodiscard]] auto usable_postings() const -> result<position_postings const*>;
+    [[nodiscard]] auto usable_postings() const -> result<postings_segment_set const*>;
 
     // Working state of one indexed patch, threaded through the phases below
     // (defined with publish_indexed_patch).
@@ -605,6 +611,35 @@ class database_manager
     [[nodiscard]] auto stage_patch_tree(indexed_patch_context& ctx) -> result<void>;
     [[nodiscard]] auto stage_folded_tree(indexed_patch_context& ctx, tree_descriptor& tree_payload) -> result<void>;
 
+    // One attempt of append_games.
+    struct append_attempt
+    {
+        // Per input game: its id, or nullopt for a duplicate.
+        std::vector<std::optional<game_id>> ids;
+        // The postings chain reached its hard segment limit before anything was
+        // written: compact it, then attempt again.
+        bool compaction_required {false};
+    };
+
+    // append_games without the compaction retry. Caller must hold generation_mutex_.
+    [[nodiscard]] auto append_games_once(std::span<game const> games) -> result<append_attempt>;
+    // The indexed append: one FULL transaction holding the canonical inserts, the
+    // postings segment of the accepted games, their tree run (when a tree is
+    // usable) and the new snapshot row.
+    [[nodiscard]] auto append_published(game_store& canonical,
+                                        postings_segment_set const& postings,
+                                        std::span<game const> games,
+                                        derived_index_report const& status) -> result<append_attempt>;
+    // The appended games' tree run, staged for publication; drops the tree
+    // descriptor when the tree is not usable.
+    [[nodiscard]] auto stage_appended_tree(indexed_patch_context& ctx,
+                                           derived_index_report const& status,
+                                           std::span<game_id const> accepted_ids) -> result<void>;
+    // The metadata chain of a compaction's payload: a quiet interval when no
+    // override survives the merge, else one checkpoint holding the overrides.
+    [[nodiscard]] auto stage_compaction_metadata(indexed_patch_context& ctx, std::vector<position_metadata_after_image> overrides)
+        -> result<void>;
+
     // The shared body of publish_snapshot_chain, the metadata repair and the
     // edit: rename every staged file (no replace), fsync the directory, prepare
     // readers, FULL-commit (with the edit's canonical UPDATE and sequence
@@ -628,7 +663,7 @@ class database_manager
     // Replaces a corrupt metadata chain by one sparse checkpoint derived from
     // canonical SQLite (no chess replay), after proving the baseline membership
     // still matches; fails (leaving the caller to rebuild) when it does not.
-    auto repair_metadata_chain(position_postings baseline) -> result<void>;
+    auto repair_metadata_chain(postings_segment_set baseline) -> result<void>;
 
     // ── Composite snapshot publication (private) ──────────────────────────────
     //

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -17,6 +18,28 @@ namespace motif::db
 struct dedup_summary
 {
     std::size_t removed {};
+};
+
+// How begin_transaction() acquires the SQLite write lock. deferred is plain
+// BEGIN: the lock is taken by the first write, which can then fail with
+// SQLITE_BUSY mid-batch. immediate is BEGIN IMMEDIATE: the lock is taken (or
+// the call fails) up front, which is what a manager-owned atomic batch wants.
+enum class transaction_mode : std::uint8_t
+{
+    deferred,
+    immediate,
+};
+
+// What prepare_commit() left in the still-open transaction.
+struct prepared_commit
+{
+    // mutation_state.mutation_seq as the transaction will commit it: already
+    // advanced when `advanced` is true. This is the value a snapshot row
+    // written in the same transaction must cover.
+    std::uint64_t mutation_seq {};
+    // True when the batch changed index-relevant canonical data and the
+    // sequence was therefore advanced (exactly once) by prepare_commit().
+    bool advanced {false};
 };
 
 // Owns the bulk-insert path for the SQLite game store: entity deduplication
@@ -136,8 +159,55 @@ class game_writer
     // later COMMIT, and the caller's transaction stays usable. Inside a
     // writer-owned batch the failure poisons the batch instead (no savepoint
     // per row on the bulk path); deduplicate() additionally always savepoints.
-    auto begin_transaction() -> result<void>;
+    //
+    // Manager-owned atomic batch (database_manager insert/import). When the
+    // caller must put more rows into the SAME transaction -- the published
+    // snapshot row -- and commit it under its own COMMIT protocol, the commit
+    // is split in two:
+    //
+    //   begin_transaction(transaction_mode::immediate)
+    //   insert()/insert_raw() ...        checked inserts; ids returned as usual
+    //   prepare_commit()                 allocator high-water mark written and
+    //                                    the sequence advanced, once, in the
+    //                                    open transaction; returns the new
+    //                                    sequence for the snapshot row
+    //   ... caller's own statements on the same connection (snapshot row) ...
+    //   caller's COMMIT, then finish_external_commit()   -- success
+    //   or rollback_transaction()                        -- any failure, an
+    //                                    unknown COMMIT outcome included
+    //
+    // commit_transaction() after prepare_commit() does not repeat either write
+    // (it only COMMITs), so prepare + commit_transaction() ends in the same
+    // state as commit_transaction() alone. Once prepared, the batch accepts no
+    // further canonical change: insert()/insert_raw() fail with
+    // invalid_argument without touching the database, and a game_store
+    // mutation fails and poisons the batch, because the one sequence advance
+    // has already been spent. The only exits are commit and rollback.
+    //
+    // prepare_commit() requires a writer-owned open batch (invalid_argument
+    // otherwise, nothing changed). If the batch is poisoned, or either write
+    // fails, it rolls the batch back itself (the same fail-closed rule as a
+    // failed commit_transaction()) and returns the error; calling
+    // rollback_transaction() afterwards is harmless. A second call on a
+    // prepared batch returns the same result without writing again.
+    //
+    // finish_external_commit() is the caller's statement that it COMMITted the
+    // prepared transaction itself. It closes the batch exactly as a successful
+    // commit_transaction() does: the batch is no longer open, pending clears,
+    // data_revision() advances, and the allocator cache (equal to the table
+    // after prepare_commit()) stays valid. Calling it on a batch that was not
+    // prepared is a caller bug: the sequence advance and counter write were
+    // never made and cannot be repaired here (the allocator cache is dropped so
+    // the next use reloads it). When the COMMIT failed, or its outcome is
+    // unknown, call rollback_transaction() instead (or
+    // game_store::rollback_transaction(), which also clears the store's own id
+    // caches): it rolls back a transaction that is still open, does nothing to
+    // one that is already gone, and resets the allocator and the id caches, so
+    // ids the batch handed out may be reissued.
+    auto begin_transaction(transaction_mode mode = transaction_mode::deferred) -> result<void>;
     auto commit_transaction() -> result<void>;
+    auto prepare_commit() -> result<prepared_commit>;
+    auto finish_external_commit() noexcept -> void;
     auto rollback_transaction() noexcept -> void;
 
     // Release player, event, and tag id caches. Call after a bulk import to

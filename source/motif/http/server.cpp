@@ -1298,11 +1298,12 @@ void server::impl::setup_routes()
 
                  auto game_id = motif::db::game_id {};
                  {
-                     // One generation scope spans insert, provenance flip, and the compensating
-                     // remove so no reader can observe the intermediate imported-source state.
                      auto const scope = database.lock_generation();
                      motif::import::import_worker worker {database};
-                     auto worker_result = worker.process(pgn_game);
+                     auto worker_result = worker.process(
+                         pgn_game,
+                         motif::db::game_provenance {
+                             .source_type = "manual", .source_label = req_body.source_label, .review_status = review_status});
 
                      if (!worker_result) {
                          if (worker_result.error() == motif::import::error_code::duplicate) {
@@ -1322,15 +1323,6 @@ void server::impl::setup_routes()
                      }
 
                      game_id = worker_result->game_id;
-
-                     // import_worker inserts with source_type='imported' (schema default);
-                     // flip to 'manual' provenance now.
-                     auto prov_res = database.set_manual_game_provenance(game_id, req_body.source_label, review_status);
-                     if (!prov_res) {
-                         static_cast<void>(database.remove_game(game_id));
-                         set_json_error(res, http_internal_error, "game creation failed");
-                         return;
-                     }
                  }
 
                  std::string body {};

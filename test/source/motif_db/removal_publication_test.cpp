@@ -152,11 +152,25 @@ struct removal_bundle
         require_equivalent_to_fresh_ids(*manager, bundle, corpus, ids, with_tree, seed);
     }
 
-    // A game added after the last build (an insert is not incremental: it leaves the indexes stale until a rebuild).
+    // A game added after the last build; insert_game() publishes it incrementally, so the indexes stay usable.
     auto insert(model_game const& model) -> game_id
     {
         auto const inserted = manager->insert_game(to_db_game(model, 900U + corpus.size()));
         REQUIRE(inserted.has_value());
+        corpus.push_back(model);
+        ids.push_back(*inserted);
+        return *inserted;
+    }
+
+    // A canonical-only write: one committed writer batch that advances the mutation sequence but publishes nothing, leaving the
+    // indexes stale until a rebuild.
+    auto insert_canonical_only(model_game const& model) -> game_id
+    {
+        auto const scope = manager->lock_generation();
+        REQUIRE(manager->writer().begin_transaction().has_value());
+        auto const inserted = manager->writer().insert(to_db_game(model, 900U + corpus.size()));
+        REQUIRE(inserted.has_value());
+        REQUIRE(manager->writer().commit_transaction().has_value());
         corpus.push_back(model);
         ids.push_back(*inserted);
         return *inserted;
@@ -543,10 +557,11 @@ TEST_CASE("removing every game leaves valid, empty, current indexes that survive
         env.reopen();
         require_empty_answers(env);
 
-        // A later insert is not incremental: it leaves the indexes stale until a rebuild, which then serves the new game alone.
+        // A later insert publishes incrementally: the indexes serve the new game alone without a rebuild, and a rebuild agrees.
         auto const added = env.insert(fixture_games()[4]);
-        CHECK_FALSE(env.status().postings_usable);
+        CHECK(env.status().postings_usable);
         CHECK(added.value > 5U);  // removal never recycles an id
+        env.require_equivalent(seed + 98U);  // NOLINT(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- step label
         env.rebuild_all();
         env.require_equivalent(seed + 99U);  // NOLINT(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- step label
     }
@@ -666,8 +681,8 @@ TEST_CASE("a removal on indexes that do not cover the bundle stays canonical-onl
     constexpr auto random_games = std::size_t {8};
     for (auto const tree : {true, false}) {
         removal_bundle env {seed, random_games, tree};
-        // An insert the indexes do not cover yet makes the baseline stale.
-        env.insert(fixture_games()[3]);
+        // A canonical-only write the indexes do not cover yet makes the baseline stale.
+        env.insert_canonical_only(fixture_games()[3]);
         REQUIRE_FALSE(env.status().postings_usable);
         auto const before = snapshot_of(env);
 
@@ -696,7 +711,7 @@ TEST_CASE("a removal on indexes that do not cover the bundle stays canonical-onl
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear sequence.
-TEST_CASE("a removal followed by an insert that restores the game count still fails closed until a rebuild",
+TEST_CASE("a removal followed by a canonical-only insert that restores the game count still fails closed until a rebuild",
           "[motif-db][pr7][removal][stale]")
 {
     constexpr auto seed = std::uint64_t {901U};
@@ -707,7 +722,7 @@ TEST_CASE("a removal followed by an insert that restores the game count still fa
         env.require_equivalent(seed);
         auto const count_after_removal = env.corpus.size();
 
-        env.insert(fixture_games()[4]);  // the count is back to what it was before the removal
+        env.insert_canonical_only(fixture_games()[4]);  // the count is back to what it was before the removal
         REQUIRE(env.corpus.size() == count_after_removal + 1U);
         CHECK_FALSE(env.status().postings_usable);
         CHECK_FALSE(env.status().tree_usable);

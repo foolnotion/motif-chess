@@ -47,6 +47,7 @@ class board
     friend auto parse_fen(std::string_view fen) -> result<board>;
     friend auto write_fen(board const& position) -> std::string;
     friend auto apply_encoded_move(board& position, std::uint16_t encoded_move) -> void;
+    friend auto apply_legal_encoded_move(board& position, std::uint16_t encoded_move) -> result<void>;
     friend auto replay(std::span<std::uint16_t const> moves, std::uint16_t ply) -> result<board>;
     friend auto san(board const& position, std::uint16_t encoded_move) -> std::string;
     friend auto apply_san(board& position, std::string_view san_move) -> result<std::uint16_t>;
@@ -71,6 +72,11 @@ struct move_info
 [[nodiscard]] auto apply_san(board& position, std::string_view san_move) -> result<std::uint16_t>;
 [[nodiscard]] auto legal_moves(board const& position) -> std::vector<move_info>;
 [[nodiscard]] auto apply_uci(board& position, std::string_view uci_move) -> result<move_info>;
+// Trusted replay: the move MUST be legal in `position`; an illegal word aborts inside chesslib. Use only for
+// moves already validated (e.g. stored in the database).
 auto apply_encoded_move(board& position, std::uint16_t encoded_move) -> void;
+// Untrusted replay: applies the move only if it is legal in `position`; otherwise returns invalid_move and
+// leaves `position` unchanged.
+[[nodiscard]] auto apply_legal_encoded_move(board& position, std::uint16_t encoded_move) -> result<void>;
 
 }  // namespace motif::chess

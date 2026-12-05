@@ -332,8 +332,9 @@ TEST_CASE("an index-relevant patch on a stale baseline is refused before any UPD
     constexpr auto seed = std::uint64_t {761U};
     constexpr auto random_games = std::size_t {6};
     edit_bundle env {seed, random_games, /*tree=*/true};
-    // An insert the indexes do not cover yet makes the baseline stale.
-    REQUIRE(env.manager->insert_game(motif_test::to_db_game(motif_test::fixture_games()[3], 999)).has_value());
+    // A canonical-only write the indexes do not cover yet makes the baseline stale.
+    constexpr auto stale_game_seed = std::size_t {999};
+    motif_test::insert_canonical_only(*env.manager, motif_test::to_db_game(motif_test::fixture_games()[3], stale_game_seed));
     REQUIRE_FALSE(env.status().postings_usable);
     auto const seq = env.status().mutation_seq;
     auto const generation = env.status().publication_generation;

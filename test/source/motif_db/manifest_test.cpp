@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -214,7 +215,7 @@ TEST_CASE("manifest: an unknown payload version is rejected as schema_mismatch",
 {
     auto manifest = motif::db::build_manifest(1, covered_seq, game_total, built_payload(covered_seq, game_total, /*with_tree=*/false));
     REQUIRE(manifest.has_value());
-    auto const future = parse_with_checksum(manifest->payload_json, 3);
+    auto const future = parse_with_checksum(manifest->payload_json, 4);
     REQUIRE_FALSE(future.has_value());
     CHECK(future.error() == motif::db::error_code::schema_mismatch);
 }
@@ -234,13 +235,14 @@ TEST_CASE("manifest: a v2-shaped payload with segment sets and patch runs is rej
     auto const with_unknown = forged(manifest->payload_json, R"("bundle":{)", R"("retired_documents":[],"bundle":{)");
     CHECK_FALSE(parse_with_checksum(with_unknown).has_value());
 
-    // Two segments: PR 5 accepts exactly one.
-    auto two_segments = built_payload(covered_seq, game_total, /*with_tree=*/false);
-    two_segments.segments.push_back(two_segments.segments.front());
-    two_segments.segments.back().artifact = postings_artifact(artifact_id_b);
-    auto encoded = motif::db::encode_payload(two_segments);
-    REQUIRE(encoded.has_value());
-    auto const multi = motif::db::decode_payload(1, *encoded);
+    // Two segments: payload versions 1 and 2 accept exactly one, however the
+    // payload is spelled. (The typed encoder would write such a payload as version 3.)
+    auto const segments_open = std::string {R"("segments":[)"};
+    auto const v1_segment_begin = manifest->payload_json.find(segments_open) + segments_open.size();
+    auto const v1_segment_end = manifest->payload_json.find(']', v1_segment_begin);
+    auto const v1_segment = manifest->payload_json.substr(v1_segment_begin, v1_segment_end - v1_segment_begin);
+    auto const v1_two_segments = forged(manifest->payload_json, v1_segment, v1_segment + "," + v1_segment);
+    auto const multi = motif::db::decode_payload(1, v1_two_segments);
     REQUIRE_FALSE(multi.has_value());
     CHECK(multi.error() == motif::db::error_code::schema_mismatch);
 
@@ -698,4 +700,333 @@ TEST_CASE("manifest: a v1 payload decodes to the normalized form with empty chai
     // v1 keeps its old coverage rules: the segment's source sequence IS the coverage.
     auto payload = built_payload(covered_seq - 1, game_total, /*with_tree=*/false);
     CHECK_FALSE(motif::db::build_manifest(1, 7, 10, payload).has_value());
+}
+
+// ── Payload version 3: disjoint segments and quiet metadata intervals ───────
+
+namespace
+{
+
+constexpr auto multi_covered = std::uint64_t {9};
+constexpr auto multi_games = std::uint64_t {10};
+constexpr auto first_segment_source = std::uint64_t {4};
+constexpr auto second_segment_source = std::uint64_t {7};
+constexpr auto first_segment_documents = std::uint64_t {6};
+constexpr auto second_segment_documents = std::uint64_t {4};
+constexpr auto multi_tree_id = 500U;
+
+auto segment_at(std::string const& artifact_id, std::uint64_t const source, std::uint64_t const documents) -> motif::db::postings_segment
+{
+    return {.artifact = postings_artifact(artifact_id),
+            .source_mutation_seq = source,
+            .document_count = documents,
+            .min_content_revision = 1,
+            .max_content_revision = 1};
+}
+
+// Segments at sequences 4 (6 documents) and 7 (4 documents), covering 9. The
+// metadata chain from the earliest source tiles as run (4,5], quiet (5,7],
+// run (7,8], quiet (8,9].
+auto multi_payload() -> motif::db::snapshot_payload
+{
+    // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- interval endpoints and run ids follow the comment
+    // above.
+    auto payload = unbuilt_payload();
+    payload.segments = {segment_at(artifact_id_a, first_segment_source, first_segment_documents),
+                        segment_at(artifact_id_b, second_segment_source, second_segment_documents)};
+    payload.metadata.runs = {metadata_run_descriptor(301, 4, 5), metadata_run_descriptor(302, 7, 8)};
+    payload.metadata.quiet = {{.from_exclusive_seq = 5, .to_inclusive_seq = 7}, {.from_exclusive_seq = 8, .to_inclusive_seq = 9}};
+    // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+    return payload;
+}
+
+auto builds_multi(motif::db::snapshot_payload const& payload,
+                  std::uint64_t const covered = multi_covered,
+                  std::uint64_t const games = multi_games) -> bool
+{
+    return motif::db::build_manifest(1, covered, games, payload).has_value();
+}
+
+auto mutated_multi(auto const& mutate) -> motif::db::snapshot_payload
+{
+    auto payload = multi_payload();
+    mutate(payload);
+    return payload;
+}
+
+}  // namespace
+
+TEST_CASE("manifest: a multi-segment payload with quiet intervals round-trips as version 3", "[motif-db][manifest][v3]")
+{
+    auto manifest = motif::db::build_manifest(chain_generation, multi_covered, multi_games, multi_payload());
+    REQUIRE(manifest.has_value());
+    CHECK(manifest->payload_version == motif::db::snapshot_payload_version_3);
+    CHECK(manifest->payload_json.contains(R"("quiet_intervals":[{"from_exclusive_seq":"5","to_inclusive_seq":"7"})"));
+
+    auto const parsed =
+        motif::db::parse_manifest(chain_generation, multi_covered, multi_games, 3, manifest->payload_json, manifest->payload_checksum);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->payload.segments == multi_payload().segments);
+    CHECK(parsed->payload.metadata == multi_payload().metadata);
+    CHECK(parsed->postings_segments().size() == 2U);
+    CHECK(parsed->postings() == parsed->postings_segments().data());
+    // Quiet intervals are not artifacts: 2 segments + 2 runs.
+    CHECK(motif::db::referenced_artifacts(parsed->payload).size() == 4U);
+    CHECK(motif::db::referenced_artifact_filenames(parsed->payload).size() == 4U);
+
+    tmp_file const tmp {"v3-cache"};
+    REQUIRE(motif::db::write_manifest(tmp.path, *manifest).has_value());
+    auto const reread = motif::db::read_manifest(tmp.path);
+    REQUIRE(reread.has_value());
+    CHECK(reread->payload_version == 3U);
+    CHECK(reread->payload.metadata == multi_payload().metadata);
+
+    // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- sequences follow multi_payload's layout.
+    // A tree rides along unchanged, with the same chain rules as version 2.
+    auto with_tree = multi_payload();
+    with_tree.tree = motif::db::tree_descriptor {.covered_mutation_seq = multi_covered,
+                                                 .max_root_ply = tree_horizon,
+                                                 .completeness_policy = std::string {motif::db::tree_completeness_policy_name},
+                                                 .checkpoint = tree_artifact(hex_id(multi_tree_id)),
+                                                 .base_mutation_seq = 6,
+                                                 .child_frequency_mode = motif::db::tree_child_frequency_mode::postings,
+                                                 .patch_runs = {tree_run_descriptor(601, 6, multi_covered)}};
+    with_tree.tree->checkpoint.format_version = motif::db::opening_tree_index_format_version;
+    auto const tree_manifest = motif::db::build_manifest(1, multi_covered, multi_games, with_tree);
+    REQUIRE(tree_manifest.has_value());
+    auto const tree_parsed =
+        motif::db::parse_manifest(1, multi_covered, multi_games, 3, tree_manifest->payload_json, tree_manifest->payload_checksum);
+    REQUIRE(tree_parsed.has_value());
+    CHECK(tree_parsed->payload.tree == with_tree.tree);
+    auto gap_tree = with_tree;
+    gap_tree.tree->patch_runs[0].from_exclusive_seq = 5;  // not at the tree base
+    CHECK_FALSE(builds_multi(gap_tree));
+    auto short_tree = with_tree;
+    short_tree.tree->patch_runs[0].to_inclusive_seq = 8;  // does not reach tree coverage
+    // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+    CHECK_FALSE(builds_multi(short_tree));
+    auto ahead_tree = with_tree;
+    ahead_tree.tree->covered_mutation_seq = multi_covered + 1;
+    ahead_tree.tree->patch_runs[0].to_inclusive_seq = multi_covered + 1;
+    CHECK_FALSE(builds_multi(ahead_tree));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
+TEST_CASE("manifest: version 3 is emitted only when needed and never decodes as an older version", "[motif-db][manifest][v3]")
+{
+    CHECK(motif::db::required_payload_version(multi_payload()) == 3U);
+
+    // A single segment with a quiet interval needs 3.
+    // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- sequences follow the comment above.
+    auto quiet_only = built_payload(5, game_total, /*with_tree=*/false);
+    quiet_only.metadata.quiet = {{.from_exclusive_seq = 5, .to_inclusive_seq = 9}};
+    // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+    CHECK(motif::db::required_payload_version(quiet_only) == 3U);
+    CHECK(motif::db::build_manifest(1, 9, game_total, quiet_only).has_value());
+
+    // Two segments with no chain at all (both at the coverage) also need 3.
+    auto flat = unbuilt_payload();
+    flat.segments = {segment_at(artifact_id_a, multi_covered, first_segment_documents),
+                     segment_at(artifact_id_b, multi_covered, second_segment_documents)};
+    CHECK(motif::db::required_payload_version(flat) == 3U);
+    CHECK(builds_multi(flat));
+
+    // Everything below 3 keeps its bytes: no quiet key, version 1 and 2 unchanged.
+    auto const v1_manifest =
+        motif::db::build_manifest(1, covered_seq, game_total, built_payload(covered_seq, game_total, /*with_tree=*/true));
+    REQUIRE(v1_manifest.has_value());
+    CHECK(v1_manifest->payload_version == 1U);
+    CHECK_FALSE(v1_manifest->payload_json.contains("quiet_intervals"));
+    auto const v2_manifest = motif::db::build_manifest(chain_generation, chain_seq, game_total, chain_payload());
+    REQUIRE(v2_manifest.has_value());
+    CHECK(v2_manifest->payload_version == 2U);
+    CHECK_FALSE(v2_manifest->payload_json.contains("quiet_intervals"));
+
+    // Version 3 JSON is not readable as version 1 or 2, and version 2 JSON is not
+    // readable as version 3 (a v3 decoder never guesses a missing quiet list).
+    auto const v3_manifest = motif::db::build_manifest(1, multi_covered, multi_games, multi_payload());
+    REQUIRE(v3_manifest.has_value());
+    for (auto const older : {1U, 2U}) {
+        CHECK_FALSE(
+            motif::db::parse_manifest(1, multi_covered, multi_games, older, v3_manifest->payload_json, v3_manifest->payload_checksum)
+                .has_value());
+    }
+    CHECK_FALSE(
+        motif::db::parse_manifest(chain_generation, chain_seq, game_total, 3, v2_manifest->payload_json, v2_manifest->payload_checksum)
+            .has_value());
+
+    // A version 2 spelling holding two segments is refused as schema_mismatch.
+    auto const segments_open = std::string {R"("segments":[)"};
+    auto const begin = v2_manifest->payload_json.find(segments_open) + segments_open.size();
+    auto const end = v2_manifest->payload_json.find(']', begin);
+    auto const segment_json = v2_manifest->payload_json.substr(begin, end - begin);
+    auto const v2_two_segments = forged(v2_manifest->payload_json, segment_json, segment_json + "," + segment_json);
+    auto const rejected = motif::db::decode_payload(2, v2_two_segments);
+    REQUIRE_FALSE(rejected.has_value());
+    CHECK(rejected.error() == motif::db::error_code::schema_mismatch);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
+TEST_CASE("manifest: v3 segments are bounded, summed without overflow and uniquely named", "[motif-db][manifest][v3]")
+{
+    constexpr auto first_id = 1000U;
+    auto const many = [](std::size_t const count) -> motif::db::snapshot_payload
+    {
+        auto payload = unbuilt_payload();
+        for (auto index = std::size_t {0}; index < count; ++index) {
+            payload.segments.push_back(segment_at(hex_id(first_id + static_cast<std::uint32_t>(index)), multi_covered, 1));
+        }
+        return payload;
+    };
+    CHECK(builds_multi(many(motif::db::max_postings_segments), multi_covered, motif::db::max_postings_segments));
+    CHECK_FALSE(builds_multi(many(motif::db::max_postings_segments + 1), multi_covered, motif::db::max_postings_segments + 1));
+    auto const oversized = motif::db::encode_payload(many(motif::db::max_postings_segments + 1));
+    REQUIRE(oversized.has_value());
+    CHECK_FALSE(motif::db::decode_payload(3, *oversized).has_value());
+
+    // The document total must neither wrap nor exceed the int64 counter range.
+    constexpr auto counter_max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    auto huge = unbuilt_payload();
+    huge.segments = {segment_at(artifact_id_a, multi_covered, counter_max), segment_at(artifact_id_b, multi_covered, 1)};
+    CHECK_FALSE(builds_multi(huge, multi_covered, counter_max));
+    huge.segments[1].document_count = counter_max;
+    CHECK_FALSE(builds_multi(huge, multi_covered, counter_max));
+    huge.segments[1].document_count = 0;
+    CHECK(builds_multi(huge, multi_covered, counter_max));
+
+    // Counts: the segments' total must equal the canonical count without patches,
+    // and may only exceed it when a checkpoint or run can retire documents. Quiet
+    // intervals retire nothing.
+    CHECK_FALSE(builds_multi(multi_payload(), multi_covered, multi_games + 1));  // fewer documents than games
+    CHECK(builds_multi(multi_payload(), multi_covered, multi_games - 1));  // runs may have retired one
+    auto quiet_chain = multi_payload();
+    quiet_chain.metadata.runs.clear();
+    quiet_chain.metadata.quiet = {{.from_exclusive_seq = first_segment_source, .to_inclusive_seq = multi_covered}};
+    CHECK(builds_multi(quiet_chain));
+    CHECK_FALSE(builds_multi(quiet_chain, multi_covered, multi_games - 1));
+
+    // Artifacts are unique across all segments and the chain.
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.segments[1].artifact = target.segments[0].artifact; })));
+    CHECK_FALSE(builds_multi(
+        mutated_multi([](auto& target) -> void { target.segments[1].artifact.filename = target.segments[0].artifact.filename; })));
+    CHECK_FALSE(
+        builds_multi(mutated_multi([](auto& target) -> void { target.metadata.runs[0].artifact.id = target.segments[1].artifact.id; })));
+    // A segment may not claim a source beyond the coverage.
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.segments[1].source_mutation_seq = multi_covered + 1; })));
+    // A built snapshot references at least one segment, an unbuilt one none.
+    CHECK_FALSE(motif::db::build_manifest(1, multi_covered, 0, unbuilt_payload()).has_value());
+    CHECK_FALSE(motif::db::build_manifest(1, std::nullopt, 0, multi_payload()).has_value());
+    auto unbuilt_with_quiet = unbuilt_payload();
+    unbuilt_with_quiet.metadata.quiet = {{.from_exclusive_seq = 1, .to_inclusive_seq = 2}};
+    CHECK_FALSE(motif::db::build_manifest(1, std::nullopt, 0, unbuilt_with_quiet).has_value());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
+TEST_CASE("manifest: checkpoint, runs and quiet intervals must tile from the earliest source to coverage", "[motif-db][manifest][v3]")
+{
+    // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- sequences follow multi_payload's layout.
+    REQUIRE(builds_multi(multi_payload()));
+
+    // The chain starts at the earliest source (4), whichever segment comes first,
+    // and not at the latest (7).
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.segments[0].source_mutation_seq = 3; })));
+    CHECK(builds_multi(mutated_multi([](auto& target) -> void { std::swap(target.segments[0], target.segments[1]); })));
+
+    // Gaps.
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet[0].to_inclusive_seq = 6; })));  // (6,7] untiled
+    CHECK_FALSE(
+        builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet[0].from_exclusive_seq = 6; })));  // (5,6] untiled
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet.pop_back(); })));  // short of coverage
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet.erase(target.metadata.quiet.begin()); })));
+    // Overlaps.
+    CHECK_FALSE(
+        builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet[0].from_exclusive_seq = 4; })));  // with run (4,5]
+    CHECK_FALSE(
+        builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet[0].to_inclusive_seq = 8; })));  // with run (7,8]
+    CHECK_FALSE(
+        builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet[1].from_exclusive_seq = 7; })));  // with run (7,8]
+    // Beyond coverage, empty and out-of-range intervals.
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet[1].to_inclusive_seq = 10; })));
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet[0].to_inclusive_seq = 5; })));  // empty
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { target.metadata.quiet[0].to_inclusive_seq = 4; })));  // reversed
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void
+                                           { target.metadata.quiet[1].to_inclusive_seq = std::numeric_limits<std::uint64_t>::max(); })));
+    // Order matters: quiet intervals ascend.
+    CHECK_FALSE(builds_multi(mutated_multi([](auto& target) -> void { std::swap(target.metadata.quiet[0], target.metadata.quiet[1]); })));
+
+    // Quiet intervals must be coalesced: adjacent ones are rejected, one wide one is fine.
+    auto adjacent = multi_payload();
+    adjacent.metadata.runs.clear();
+    adjacent.metadata.quiet = {{.from_exclusive_seq = 4, .to_inclusive_seq = 6}, {.from_exclusive_seq = 6, .to_inclusive_seq = 9}};
+    CHECK_FALSE(builds_multi(adjacent));
+    adjacent.metadata.quiet = {{.from_exclusive_seq = 4, .to_inclusive_seq = 9}};
+    CHECK(builds_multi(adjacent));
+    auto adjacent_after_run = multi_payload();
+    adjacent_after_run.metadata.runs = {metadata_run_descriptor(301, 4, 5)};
+    adjacent_after_run.metadata.quiet = {{.from_exclusive_seq = 5, .to_inclusive_seq = 7},
+                                         {.from_exclusive_seq = 7, .to_inclusive_seq = 9}};
+    CHECK_FALSE(builds_multi(adjacent_after_run));  // (5,7] then (7,9] with no run between
+
+    // The checkpoint still anchors the chain at the earliest source and precedes the rest.
+    auto with_checkpoint = multi_payload();
+    with_checkpoint.metadata.checkpoint = metadata_run_descriptor(300, 4, 5);
+    with_checkpoint.metadata.runs = {metadata_run_descriptor(302, 7, 8)};
+    CHECK(builds_multi(with_checkpoint));
+    auto checkpoint_off_baseline = with_checkpoint;
+    checkpoint_off_baseline.metadata.checkpoint->from_exclusive_seq = 5;
+    CHECK_FALSE(builds_multi(checkpoint_off_baseline));
+    auto quiet_over_checkpoint = with_checkpoint;
+    quiet_over_checkpoint.metadata.quiet[0].from_exclusive_seq = 4;
+    CHECK_FALSE(builds_multi(quiet_over_checkpoint));
+    // A quiet interval may open the chain when there is no checkpoint.
+    auto quiet_first = multi_payload();
+    quiet_first.metadata.runs = {metadata_run_descriptor(302, 6, 8)};
+    quiet_first.metadata.quiet = {{.from_exclusive_seq = 4, .to_inclusive_seq = 6}, {.from_exclusive_seq = 8, .to_inclusive_seq = 9}};
+    CHECK(builds_multi(quiet_first));
+    // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+
+    // The longest valid chain alternates quiet and run: 257 quiet intervals and 256 runs.
+    constexpr auto first_run_id = 2000U;
+    constexpr auto chain_baseline = std::uint64_t {1};
+    auto longest = built_payload(chain_baseline, game_total, /*with_tree=*/false);
+    auto cursor = chain_baseline;
+    for (auto index = std::uint32_t {0}; index < motif::db::max_patch_chain_runs; ++index) {
+        longest.metadata.quiet.push_back({.from_exclusive_seq = cursor, .to_inclusive_seq = cursor + 1});
+        longest.metadata.runs.push_back(metadata_run_descriptor(first_run_id + index, cursor + 1, cursor + 2));
+        cursor += 2;
+    }
+    longest.metadata.quiet.push_back({.from_exclusive_seq = cursor, .to_inclusive_seq = cursor + 1});
+    REQUIRE(longest.metadata.quiet.size() == motif::db::max_quiet_intervals);
+    CHECK(motif::db::build_manifest(1, cursor + 1, game_total, longest).has_value());
+    longest.metadata.quiet.push_back({.from_exclusive_seq = cursor + 1, .to_inclusive_seq = cursor + 2});  // adjacent and over the bound
+    CHECK_FALSE(motif::db::build_manifest(1, cursor + 2, game_total, longest).has_value());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
+TEST_CASE("manifest: v3 wire rejects unknown fields, non-canonical counters and malformed intervals", "[motif-db][manifest][v3]")
+{
+    auto manifest = motif::db::build_manifest(1, multi_covered, multi_games, multi_payload());
+    REQUIRE(manifest.has_value());
+    auto const& json = manifest->payload_json;
+    auto const parse_v3 = [](std::string const& text) -> motif::db::result<motif::db::db_manifest>
+    { return motif::db::parse_manifest(1, multi_covered, multi_games, 3, text, motif::db::checksum_to_hex(motif::db::fnv1a64(text))); };
+    REQUIRE(parse_v3(json).has_value());
+    auto const rejects = [&](std::string const& from, std::string const& replacement) -> bool
+    { return !parse_v3(forged(json, from, replacement)).has_value(); };
+
+    CHECK(rejects(R"("quiet_intervals":[{"from_exclusive_seq":"5")", R"("quiet_intervals":[{"from_exclusive_seq":"05")"));
+    CHECK(rejects(R"("quiet_intervals":[{"from_exclusive_seq":"5")", R"("quiet_intervals":[{"from_exclusive_seq":5)"));
+    CHECK(rejects(R"("quiet_intervals":[{"from_exclusive_seq":"5")", R"("quiet_intervals":[{"from_exclusive_seq":"-5")"));
+    CHECK(rejects(R"("quiet_intervals":[{"from_exclusive_seq":"5")", R"("quiet_intervals":[{"unknown":1,"from_exclusive_seq":"5")"));
+    CHECK(rejects(R"("quiet_intervals":[{"from_exclusive_seq":"5","to_inclusive_seq":"7"})",
+                  R"("quiet_intervals":[{"from_exclusive_seq":"5","to_inclusive_seq":"9223372036854775808"})"));
+    CHECK(rejects(R"("quiet_intervals":[{"from_exclusive_seq":"5","to_inclusive_seq":"7"})",
+                  R"("quiet_intervals":[{"from_exclusive_seq":"5"})"));  // missing field
+    CHECK(rejects(R"("quiet_intervals":[)", R"("quiet_intervals":null,"unknown":[)"));
+    CHECK(rejects(
+        R"("quiet_intervals":[{"from_exclusive_seq":"5","to_inclusive_seq":"7"},)",
+        R"("quiet_intervals":[{"from_exclusive_seq":"5","to_inclusive_seq":"6"},{"from_exclusive_seq":"6","to_inclusive_seq":"7"},)"));  // uncoalesced
+    // Segment fields are as strict as in earlier versions.
+    CHECK(rejects(R"("document_encoding":"implicit_revision_1")", R"("document_encoding":"explicit")"));
+    CHECK(rejects(std::string {"\"positions.postings."} + artifact_id_b, std::string {"\"../positions.postings."} + artifact_id_b));
 }

@@ -551,3 +551,184 @@ TEST_CASE("game_writer: the last uint32 id is allocated, then allocation fails w
     REQUIRE_FALSE(store_overflow.has_value());
     CHECK(game_count(fix.db.get()) == 1);
 }
+
+namespace
+{
+
+[[nodiscard]] auto persisted_mutation_seq(sqlite3* conn) -> std::int64_t
+{
+    return scalar_int64(conn, "SELECT mutation_seq FROM mutation_state WHERE id = 1");
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
+TEST_CASE(
+    "game_writer: prepare_commit writes the allocator and sequence once; the caller's COMMIT then finish_external_commit closes the batch",
+    "[motif_db][game_writer][atomic_batch]")
+{
+    db_fixture fix;
+    using motif::db::transaction_mode;
+
+    REQUIRE(fix.writer.begin_transaction(transaction_mode::immediate).has_value());
+    // BEGIN IMMEDIATE holds the write lock before any row is written.
+    CHECK(sqlite3_txn_state(fix.db.get(), "main") == SQLITE_TXN_WRITE);
+
+    auto const first = fix.writer.insert(make_game("Alpha", "Beta"));
+    auto const second = fix.writer.insert(make_game("Gamma", "Delta"));
+    REQUIRE(first.has_value());
+    REQUIRE(second.has_value());
+    auto const duplicate = fix.writer.insert(make_game("Alpha", "Beta"));
+    REQUIRE_FALSE(duplicate.has_value());
+    CHECK(duplicate.error() == motif::db::error_code::duplicate);
+    CHECK(fix.writer.has_pending_canonical_change());
+    CHECK(persisted_next_game_id(fix.db.get()) == 1);
+    CHECK(persisted_mutation_seq(fix.db.get()) == 0);
+
+    auto const prepared = fix.writer.prepare_commit();
+    REQUIRE(prepared.has_value());
+    CHECK(prepared->advanced);
+    CHECK(prepared->mutation_seq == 1U);
+    // Both writes are in the open transaction, once, not yet committed.
+    CHECK(persisted_next_game_id(fix.db.get()) == static_cast<std::int64_t>(second->value) + 1);
+    CHECK(persisted_mutation_seq(fix.db.get()) == 1);
+    CHECK(sqlite3_get_autocommit(fix.db.get()) == 0);
+
+    // A repeated prepare reports the same result and does not advance again.
+    auto const again = fix.writer.prepare_commit();
+    REQUIRE(again.has_value());
+    CHECK(again->mutation_seq == 1U);
+    CHECK(persisted_mutation_seq(fix.db.get()) == 1);
+
+    auto const revision_before = fix.writer.data_revision();
+    REQUIRE(sqlite3_exec(fix.db.get(), "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK);
+    fix.writer.finish_external_commit();
+    CHECK_FALSE(fix.writer.has_pending_canonical_change());
+    CHECK(fix.writer.data_revision() > revision_before);
+    CHECK(persisted_mutation_seq(fix.db.get()) == 1);
+    CHECK(game_count(fix.db.get()) == 2);
+
+    // The allocator cache stayed valid across the external commit: the next
+    // standalone insert continues the sequence without a gap or reuse, and is
+    // its own transaction (sequence 2).
+    auto const next = fix.writer.insert(make_game("Epsilon", "Zeta"));
+    REQUIRE(next.has_value());
+    CHECK(next->value == second->value + 1U);
+    CHECK(persisted_mutation_seq(fix.db.get()) == 2);
+}
+
+TEST_CASE("game_writer: a prepared batch rolls back cleanly with id caches and allocator restored", "[motif_db][game_writer][atomic_batch]")
+{
+    db_fixture fix;
+
+    REQUIRE(fix.writer.begin_transaction().has_value());
+    auto const aborted = fix.writer.insert(make_game("Alpha", "Beta"));
+    REQUIRE(aborted.has_value());
+    REQUIRE(fix.writer.prepare_commit().has_value());
+    CHECK(persisted_mutation_seq(fix.db.get()) == 1);
+
+    fix.writer.rollback_transaction();
+    CHECK(sqlite3_get_autocommit(fix.db.get()) != 0);
+    CHECK_FALSE(fix.writer.has_pending_canonical_change());
+    CHECK(persisted_mutation_seq(fix.db.get()) == 0);
+    CHECK(persisted_next_game_id(fix.db.get()) == 1);
+    CHECK(game_count(fix.db.get()) == 0);
+
+    // Rolled-back player rows are gone; a stale cached player id would fail the
+    // foreign key here. The aborted id is reissued and the batch can be redone.
+    REQUIRE(fix.writer.begin_transaction().has_value());
+    auto const redone = fix.writer.insert(make_game("Alpha", "Beta"));
+    REQUIRE(redone.has_value());
+    CHECK(redone->value == aborted->value);
+    auto const prepared = fix.writer.prepare_commit();
+    REQUIRE(prepared.has_value());
+    CHECK(prepared->mutation_seq == 1U);
+    REQUIRE(fix.writer.commit_transaction().has_value());
+    CHECK(persisted_mutation_seq(fix.db.get()) == 1);
+    CHECK(persisted_next_game_id(fix.db.get()) == static_cast<std::int64_t>(redone->value) + 1);
+}
+
+TEST_CASE("game_writer: rollback after the caller's own ROLLBACK of a prepared batch is clean", "[motif_db][game_writer][atomic_batch]")
+{
+    db_fixture fix;
+
+    REQUIRE(fix.writer.begin_transaction().has_value());
+    REQUIRE(fix.writer.insert(make_game("Alpha", "Beta")).has_value());
+    REQUIRE(fix.writer.prepare_commit().has_value());
+
+    // The caller's COMMIT failed and SQLite already dropped the transaction.
+    REQUIRE(sqlite3_exec(fix.db.get(), "ROLLBACK;", nullptr, nullptr, nullptr) == SQLITE_OK);
+    fix.writer.rollback_transaction();
+    CHECK_FALSE(fix.writer.has_pending_canonical_change());
+
+    auto const fresh = fix.writer.insert(make_game("Alpha", "Beta"));
+    REQUIRE(fresh.has_value());
+    CHECK(fresh->value == 1U);
+    CHECK(persisted_mutation_seq(fix.db.get()) == 1);
+}
+
+TEST_CASE("game_writer: a prepared batch accepts no further canonical change; commit_transaction only COMMITs",
+          "[motif_db][game_writer][atomic_batch]")
+{
+    db_fixture fix;
+
+    REQUIRE(fix.writer.begin_transaction().has_value());
+    auto const kept = fix.writer.insert(make_game("Alpha", "Beta"));
+    REQUIRE(kept.has_value());
+    REQUIRE(fix.writer.prepare_commit().has_value());
+
+    auto const late = fix.writer.insert(make_game("Gamma", "Delta"));
+    REQUIRE_FALSE(late.has_value());
+    CHECK(late.error() == motif::db::error_code::invalid_argument);
+    auto const late_raw = fix.writer.insert_raw(make_game("Gamma", "Delta"));
+    REQUIRE_FALSE(late_raw.has_value());
+    CHECK(late_raw.error() == motif::db::error_code::invalid_argument);
+    CHECK(game_count(fix.db.get()) == 1);
+
+    // The rejected inserts did not poison the batch, and commit does not
+    // advance the sequence a second time.
+    REQUIRE(fix.writer.commit_transaction().has_value());
+    CHECK(persisted_mutation_seq(fix.db.get()) == 1);
+    CHECK(persisted_next_game_id(fix.db.get()) == static_cast<std::int64_t>(kept->value) + 1);
+    CHECK(game_count(fix.db.get()) == 1);
+}
+
+TEST_CASE("game_writer: prepare_commit of a duplicate-only batch does not advance the sequence, and needs an open batch",
+          "[motif_db][game_writer][atomic_batch]")
+{
+    db_fixture fix;
+
+    auto const no_batch = fix.writer.prepare_commit();
+    REQUIRE_FALSE(no_batch.has_value());
+    CHECK(no_batch.error() == motif::db::error_code::invalid_argument);
+
+    REQUIRE(fix.writer.insert(make_game("Alpha", "Beta")).has_value());
+    REQUIRE(persisted_mutation_seq(fix.db.get()) == 1);
+
+    REQUIRE(fix.writer.begin_transaction().has_value());
+    auto const duplicate = fix.writer.insert(make_game("Alpha", "Beta"));
+    REQUIRE_FALSE(duplicate.has_value());
+    CHECK(duplicate.error() == motif::db::error_code::duplicate);
+    auto const prepared = fix.writer.prepare_commit();
+    REQUIRE(prepared.has_value());
+    CHECK_FALSE(prepared->advanced);
+    CHECK(prepared->mutation_seq == 1U);
+    CHECK_FALSE(fix.writer.has_pending_canonical_change());
+    REQUIRE(fix.writer.commit_transaction().has_value());
+    CHECK(persisted_mutation_seq(fix.db.get()) == 1);
+}
+
+TEST_CASE("game_writer: prepare_commit on a poisoned batch rolls it back and fails", "[motif_db][game_writer][atomic_batch]")
+{
+    db_fixture fix;
+
+    set_persisted_next_game_id(fix.db.get(), uint32_limit + 1);
+    REQUIRE(fix.writer.begin_transaction().has_value());
+    // Allocation fails ("game id space exhausted"), poisoning the batch.
+    REQUIRE_FALSE(fix.writer.insert(make_game("Alpha", "Beta")).has_value());
+
+    auto const prepared = fix.writer.prepare_commit();
+    REQUIRE_FALSE(prepared.has_value());
+    CHECK(sqlite3_get_autocommit(fix.db.get()) != 0);
+    CHECK(persisted_mutation_seq(fix.db.get()) == 0);
+}

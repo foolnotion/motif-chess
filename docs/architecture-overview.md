@@ -62,13 +62,13 @@ Engine analysis flow:
 
 ## Known Limitations
 
-- an insert or dedup leaves the derived indexes stale (queries fail closed until rebuild); a result or
-  rating correction (`PATCH /api/games/{id}`, `database_manager::patch_game_metadata`) and a removal
-  (`database_manager::remove_game`) do not: each publishes its derived state incrementally in the same FULL
-  SQLite commit as the canonical change, but requires the indexes to be current (a removal while they are
-  stale stays canonical-only and leaves them stale) and a correction overwrites the stored value (no undo).
-  A removed game is a retired document in the immutable postings segment until the next postings rebuild;
-  until then aggregates over positions it reached decode that hash's posting block (the live summary of up to
+- when indexes are current, inserts, indexed imports, result or rating corrections
+  (`PATCH /api/games/{id}`), and removals publish their index changes with the games.
+  Writes through the bulk writer can still leave indexes stale until a rebuild;
+  corrections require current indexes, while inserts and removals on stale indexes
+  leave them stale. A correction overwrites the stored value (no undo).
+  Removed games remain in their postings segments until compaction or rebuild;
+  until then aggregates over positions they reached decode that hash's posting block (the live summary of up to
   16,384 recently asked hashes is remembered, and a paginated occurrence or game-id listing pages over the
   live entries and holds only its page, though it still decodes and validates the whole posting block). The
   tree keeps answering: each tree edge the removed game may have witnessed the minimum root ply or sample

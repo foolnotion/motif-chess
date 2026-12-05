@@ -729,7 +729,7 @@ TEST_CASE("import_pipeline: resume skips already-committed games (duplicate poli
     CHECK(second_run->committed == 0);
     CHECK(second_run->skipped == 3);
 
-    // The resume's own postings rebuild republished the exact index.
+    // The bundle was indexed and the resume appended nothing, so its exact index stayed usable.
     REQUIRE(mgr->manifest().postings() != nullptr);
     CHECK(start_position_matches(*mgr) == 3U);
 
@@ -1342,6 +1342,267 @@ constexpr motif::import::import_config k_single_batch {
 
 }  // namespace
 
+namespace
+{
+
+constexpr motif::import::import_config k_one_per_batch {
+    .num_workers = 1,
+    .num_lines = 4,
+    .batch_size = 1,
+};
+
+// Requests a stop at the first commit a manager batch makes; which fault point the
+// append commits through is the manager's business, so both are watched.
+auto cancel_after_first_manager_commit(motif::db::fault::point const where,
+                                       motif::db::fault::artifact_kind /*kind*/,
+                                       std::uint64_t /*generation*/) noexcept -> motif::db::fault::fault_action
+{
+    if ((where == motif::db::fault::point::after_canonical_commit || where == motif::db::fault::point::after_sqlite_commit)
+        && g_cancel_pipeline != nullptr)
+    {
+        g_cancel_pipeline->request_stop();
+    }
+    return motif::db::fault::fault_action::proceed;
+}
+
+// The four allocator games, none of which k_three_game_pgn contains.
+auto four_new_games_pgn() -> std::string
+{
+    return std::string {k_pgn_game_one} + k_pgn_game_two + k_pgn_game_three + k_pgn_game_four;
+}
+
+// A bundle that already holds k_three_game_pgn, imported fresh into the empty bundle (raw path),
+// so its postings are published and cover it.
+auto make_indexed_bundle(std::filesystem::path const& tmp) -> motif::db::database_manager
+{
+    auto const first_pgn = tmp / "first.pgn";
+    {
+        std::ofstream out {first_pgn};
+        out << k_three_game_pgn;
+    }
+    auto mgr = motif::db::database_manager::create(tmp / "db", "test");
+    REQUIRE(mgr.has_value());
+    motif::import::import_pipeline pipeline {*mgr};
+    auto const summary = pipeline.run(first_pgn, k_single_worker);
+    REQUIRE(summary.has_value());
+    REQUIRE(summary->committed == 3);
+    return std::move(*mgr);
+}
+
+void check_indexes_cover_bundle(motif::db::database_manager& mgr)
+{
+    auto const status = mgr.derived_index_status();
+    REQUIRE(status.has_value());
+    CHECK(status->postings_usable);
+    CHECK_FALSE(status->pending_canonical_change);
+    CHECK(status->covered_mutation_seq == std::optional<std::uint64_t> {status->mutation_seq});
+}
+
+}  // namespace
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros dominate this test's score.
+TEST_CASE("import_pipeline: an import into an indexed bundle appends in coherent batches and equals a full rebuild",
+          "[motif-import][incremental]")
+{
+    auto const tmp = std::filesystem::temp_directory_path() / "ipl_indexed_append";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    auto mgr = make_indexed_bundle(tmp);
+    auto const before = mgr.derived_index_status();
+    REQUIRE(before.has_value());
+
+    // Four new games, one repeated inside the source and the three stored games again:
+    // four duplicates, two games per batch so duplicates fall in later batches too.
+    auto const second_pgn = tmp / "second.pgn";
+    {
+        std::ofstream out {second_pgn};
+        out << four_new_games_pgn() << k_pgn_game_one << k_three_game_pgn;
+    }
+    {
+        motif::import::import_pipeline pipeline {mgr};
+        auto const summary = pipeline.run(second_pgn, k_single_worker);
+        REQUIRE(summary.has_value());
+        CHECK(summary->total_attempted == 8);
+        CHECK(summary->committed == 4);
+        CHECK(summary->skipped == 4);
+        CHECK(summary->errors == 0);
+        CHECK(summary->duplicates_removed == 0);
+        // Nothing was rebuilt: the append published the indexes itself.
+        CHECK_FALSE(summary->position_postings_metrics.has_value());
+        CHECK_FALSE(summary->opening_tree_index_metrics.has_value());
+        auto const progress = pipeline.progress();
+        CHECK(progress.games_committed == 4);
+        CHECK(progress.games_skipped == 4);
+    }
+    CHECK_FALSE(std::filesystem::exists(motif::import::checkpoint_path(mgr.dir())));
+    auto const stored = mgr.store().count_games();
+    REQUIRE(stored.has_value());
+    CHECK(*stored == 7);
+    auto const identity_index = mgr.writer().identity_index_exists();
+    REQUIRE(identity_index.has_value());
+    CHECK(*identity_index);
+
+    auto const after = mgr.derived_index_status();
+    REQUIRE(after.has_value());
+    CHECK(after->mutation_seq > before->mutation_seq);
+    check_indexes_cover_bundle(mgr);
+
+    auto const start_hash = motif::db::zobrist_hash {motif::chess::board {}.hash()};
+    auto const appended = mgr.query_position_matches(start_hash);
+    REQUIRE(appended.has_value());
+    CHECK(appended->size() == 7U);
+
+    // The incrementally maintained index answers exactly as one rebuilt from the store.
+    REQUIRE(mgr.rebuild_position_postings().has_value());
+    auto const rebuilt = mgr.query_position_matches(start_hash);
+    REQUIRE(rebuilt.has_value());
+    REQUIRE(appended->size() == rebuilt->size());
+    for (std::size_t index = 0; index < appended->size(); ++index) {
+        CHECK((*appended)[index].game_id == (*rebuilt)[index].game_id);
+        CHECK((*appended)[index].ply == (*rebuilt)[index].ply);
+        CHECK((*appended)[index].result == (*rebuilt)[index].result);
+    }
+
+    mgr.close();
+    std::filesystem::remove_all(tmp);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros dominate this test's score.
+TEST_CASE("import_pipeline: re-importing a stored source into an indexed bundle commits nothing and keeps the indexes usable",
+          "[motif-import][incremental]")
+{
+    auto const tmp = std::filesystem::temp_directory_path() / "ipl_indexed_duplicates";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    auto mgr = make_indexed_bundle(tmp);
+    {
+        motif::import::import_pipeline pipeline {mgr};
+        auto const summary = pipeline.run(tmp / "first.pgn", k_single_worker);
+        REQUIRE(summary.has_value());
+        CHECK(summary->committed == 0);
+        CHECK(summary->skipped == 3);
+        CHECK(summary->errors == 0);
+        CHECK(summary->duplicates_removed == 0);
+    }
+    CHECK_FALSE(std::filesystem::exists(motif::import::checkpoint_path(mgr.dir())));
+    auto const stored = mgr.store().count_games();
+    REQUIRE(stored.has_value());
+    CHECK(*stored == 3);
+    check_indexes_cover_bundle(mgr);
+    CHECK(start_position_matches(mgr) == 3U);
+
+    mgr.close();
+    std::filesystem::remove_all(tmp);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros dominate this test's score.
+TEST_CASE("import_pipeline: a cancel on an indexed bundle leaves committed batches indexed and resume appends the rest",
+          "[motif-import][incremental]")
+{
+    auto const tmp = std::filesystem::temp_directory_path() / "ipl_indexed_cancel";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    auto mgr = make_indexed_bundle(tmp);
+    auto const second_pgn = tmp / "second.pgn";
+    {
+        std::ofstream out {second_pgn};
+        out << four_new_games_pgn();
+    }
+
+    {
+        motif::import::import_pipeline pipeline {mgr};
+        g_cancel_pipeline = &pipeline;
+        motif::db::fault::scoped_hook const hook {cancel_after_first_manager_commit};
+        auto const summary = pipeline.run(second_pgn, k_one_per_batch);
+        g_cancel_pipeline = nullptr;
+        REQUIRE(summary.has_value());
+        CHECK_FALSE(summary->position_postings_metrics.has_value());
+    }
+
+    // Every batch that committed is already in the exact index; no repair is pending.
+    auto const stored = mgr.store().count_games();
+    REQUIRE(stored.has_value());
+    auto const partial = *stored - 3;
+    CHECK(partial >= 1);
+    CHECK(partial < 4);
+    check_indexes_cover_bundle(mgr);
+    CHECK(std::cmp_equal(start_position_matches(mgr), *stored));
+    auto const saved = motif::import::read_checkpoint(mgr.dir());
+    REQUIRE(saved.has_value());
+    CHECK(saved->source_path == second_pgn.string());
+
+    {
+        motif::import::import_pipeline pipeline {mgr};
+        auto const resumed = pipeline.resume(second_pgn, k_one_per_batch);
+        REQUIRE(resumed.has_value());
+        // Re-read from the start: the games already appended come back as duplicates.
+        CHECK(std::cmp_equal(resumed->skipped, partial));
+        CHECK(std::cmp_equal(resumed->committed, 4 - partial));
+        CHECK_FALSE(resumed->position_postings_metrics.has_value());
+    }
+    CHECK_FALSE(std::filesystem::exists(motif::import::checkpoint_path(mgr.dir())));
+    check_indexes_cover_bundle(mgr);
+    CHECK(start_position_matches(mgr) == 7U);
+
+    mgr.close();
+    std::filesystem::remove_all(tmp);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros dominate this test's score.
+TEST_CASE("import_pipeline: a failing batch on an indexed bundle rolls back whole, keeps earlier batches indexed and resume completes",
+          "[motif-import][incremental][checkpoint]")
+{
+    auto const tmp = std::filesystem::temp_directory_path() / "ipl_indexed_fatal";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    auto mgr = make_indexed_bundle(tmp);
+    auto const& bundle_dir = mgr.dir();
+    auto const second_pgn = tmp / "second.pgn";
+    {
+        std::ofstream out {second_pgn};
+        out << four_new_games_pgn();
+    }
+
+    // Games one and two form the first batch; the second batch holds three and four, and
+    // four is rejected, so the whole second batch must roll back (game three included).
+    exec_on_bundle(bundle_dir,
+                   "CREATE TRIGGER reject_alloc_four BEFORE INSERT ON game "
+                   "WHEN (SELECT name FROM player WHERE id = NEW.white_id) = 'Alloc Four W' "
+                   "BEGIN SELECT RAISE(ABORT, 'injected failure'); END;");
+    {
+        motif::import::import_pipeline pipeline {mgr};
+        auto const failed = pipeline.run(second_pgn, k_single_worker);
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error() == motif::import::error_code::io_failure);
+    }
+    CHECK(committed_scalar(bundle_dir, "SELECT COUNT(*) FROM game") == 5);
+    check_indexes_cover_bundle(mgr);
+    CHECK(start_position_matches(mgr) == 5U);
+    auto const saved = motif::import::read_checkpoint(bundle_dir);
+    REQUIRE(saved.has_value());
+    CHECK(saved->source_path == second_pgn.string());
+
+    exec_on_bundle(bundle_dir, "DROP TRIGGER reject_alloc_four;");
+    {
+        motif::import::import_pipeline pipeline {mgr};
+        auto const resumed = pipeline.resume(second_pgn, k_single_worker);
+        REQUIRE(resumed.has_value());
+        CHECK(resumed->committed == 2);
+        CHECK(resumed->skipped == 2);
+    }
+    CHECK_FALSE(motif::import::read_checkpoint(bundle_dir).has_value());
+    CHECK(committed_scalar(bundle_dir, "SELECT COUNT(*) FROM game") == 7);
+    check_indexes_cover_bundle(mgr);
+    CHECK(start_position_matches(mgr) == 7U);
+
+    mgr.close();
+    std::filesystem::remove_all(tmp);
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros dominate this test's score.
 TEST_CASE("import_pipeline: a rebuild failing after the only (final) batch commit keeps a checkpoint and resume completes it",
           "[motif-import][checkpoint]")
@@ -1390,7 +1651,8 @@ TEST_CASE("import_pipeline: a rebuild failing after the only (final) batch commi
         REQUIRE(resumed.has_value());
         CHECK(resumed->committed == 0);
         CHECK(resumed->skipped == 3);
-        CHECK(resumed->position_postings_metrics.has_value());
+        // Reopening recovered the indexes over the committed games, so the resume is incremental.
+        CHECK_FALSE(resumed->position_postings_metrics.has_value());
     }
     CHECK_FALSE(motif::import::read_checkpoint(reopened->dir()).has_value());
     CHECK(committed_scalar(bundle_dir, "SELECT COUNT(*) FROM game") == 3);
@@ -2205,15 +2467,12 @@ TEST_CASE("import_pipeline: literal-default bundle reopens from postings", "[mot
         REQUIRE(reopened->manifest().postings() != nullptr);
         CHECK(start_position_matches(*reopened) == 3U);
 
-        // Canonical growth without a postings rebuild makes exact queries
-        // fail closed rather than silently serving stale data.
+        // Canonical growth through the manager commits the row and its postings together,
+        // so exact queries keep serving and already include the new game.
         REQUIRE(reopened->insert_game(game_from_sans("White Four", "Black Four", "1-0", {"e4", "c5"})).has_value());
-        auto const start_hash = motif::db::zobrist_hash {motif::chess::board {}.hash()};
-        auto const stale = reopened->query_position_matches(start_hash);
-        REQUIRE_FALSE(stale.has_value());
-        CHECK(stale.error() == motif::db::error_code::io_failure);
+        CHECK(start_position_matches(*reopened) == 4U);
 
-        // Rebuilding the exact index restores serving.
+        // A full rebuild from the store answers the same.
         REQUIRE(reopened->rebuild_position_postings().has_value());
         CHECK(start_position_matches(*reopened) == 4U);
 

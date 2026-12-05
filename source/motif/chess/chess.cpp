@@ -204,4 +204,18 @@ auto apply_encoded_move(board& position, std::uint16_t const encoded_move) -> vo
     chesslib::move_maker {position.impl_->native, chesslib::codec::decode(encoded_move)}.make();
 }
 
+auto apply_legal_encoded_move(board& position, std::uint16_t const encoded_move) -> result<void>
+{
+    position.ensure_impl();
+    auto& native = position.impl_->native;
+    // Match on the generator's own encoding so a word with stray flag bits or a reserved flag never aliases a legal move.
+    for (auto const& candidate : chesslib::legal_moves(native)) {
+        if (chesslib::codec::encode(candidate) == encoded_move) {
+            chesslib::move_maker {native, candidate}.make();
+            return {};
+        }
+    }
+    return tl::unexpected {error_code::invalid_move};
+}
+
 }  // namespace motif::chess

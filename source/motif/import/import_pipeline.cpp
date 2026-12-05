@@ -9,6 +9,7 @@
 #include <ios>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -394,7 +395,32 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
     // also tracking "is the identity index currently dropped". An existing
     // checkpoint means a checked resume even when it records zero accepted
     // games, so this is an explicit flag, not a game-count proxy.
-    bool const raw_mode = !resumed;
+    // An indexed bundle -- usable postings (and tree, when present) that cover a
+    // non-empty store, with its identity index in place -- is extended through
+    // database_manager::append_games(): each chunk is one atomic canonical commit
+    // that also publishes the postings segment and tree delta covering it, so the
+    // published snapshot is never stale, no identity index is dropped and nothing
+    // is rebuilt. Duplicates are reported per game by the manager. This takes
+    // precedence over the raw and checked paths, which handle every bundle whose
+    // derived indexes do not cover it (an empty one, a stale one, a resume of an
+    // interrupted raw ingest) and rebuild them once at the end.
+    bool const indexed_mode = [&]() -> bool
+    {
+        if (!config.build_position_postings_after_import || db_.dir().empty()) {
+            return false;
+        }
+        auto const status = db_.derived_index_status();
+        if (!status || !status->postings_usable || status->pending_canonical_change) {
+            return false;
+        }
+        auto const index_exists = db_.writer().identity_index_exists();
+        if (!index_exists || !*index_exists) {
+            return false;
+        }
+        auto const stored = db_.store().count_games();
+        return stored && *stored > 0;
+    }();
+    bool const raw_mode = !resumed && !indexed_mode;
 
     auto begin_sqlite_batch = [&]() -> bool
     {
@@ -458,6 +484,48 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
         return true;
     };
 
+    // Indexed mode only: prepared games awaiting their atomic append. A chunk is
+    // committed at batch_size games, at cancel and at the end of the source.
+    std::vector<motif::db::game> chunk;
+    std::vector<std::size_t> chunk_offsets;
+    std::size_t chunk_end_offset = 0;
+
+    // Appends the pending chunk as one atomic manager commit. On failure nothing
+    // of the chunk was committed (the manager's batches are atomic), so no counter
+    // and no durable cursor moves for it.
+    auto flush_indexed_chunk = [&]() -> bool
+    {
+        if (chunk.empty()) {
+            return true;
+        }
+        auto appended = db_.append_games(std::span<motif::db::game const> {chunk});
+        if (!appended) {
+            games_errored_.fetch_add(1, std::memory_order_relaxed);
+            if (log) {
+                log->error("indexed batch append failed for the {} games ending before offset {}", chunk.size(), chunk_end_offset);
+            }
+            return false;
+        }
+        for (std::size_t i = 0; i < appended->size(); ++i) {
+            if (auto const& assigned = (*appended)[i]; assigned.has_value()) {
+                last_game_id = static_cast<std::int64_t>(assigned->value);
+                committed++;
+                games_committed_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                games_skipped_.fetch_add(1, std::memory_order_relaxed);
+                if (log) {
+                    log->warn("duplicate game skipped at offset {}", chunk_offsets[i]);
+                }
+            }
+        }
+        durable_offset = chunk_end_offset;
+        durable_committed = committed;
+        durable_last_game_id = last_game_id;
+        chunk.clear();
+        chunk_offsets.clear();
+        return true;
+    };
+
     // Once drop_identity_index() below succeeds, every remaining early-return
     // path in this function must call this before returning: the DB is left
     // without its uniqueness guarantee -- and, once any raw insert has
@@ -500,7 +568,7 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
         }
     }
 
-    if (!begin_sqlite_batch()) {
+    if (!indexed_mode && !begin_sqlite_batch()) {
         if (auto restored = restore_after_raw_ingest(); !restored) {
             return tl::unexpected {restored.error()};
         }
@@ -508,6 +576,10 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
     }
 
     std::vector<pipeline_slot> slots(config.num_lines);
+    // Games stage 0 may read per pipeline round; unbounded unless indexed ingest
+    // appends between rounds.
+    auto const round_limit = indexed_mode ? config.batch_size : std::numeric_limits<std::size_t>::max();
+    std::size_t round_reads = 0;
 
     auto stage0 = [&](tf::Pipeflow& pflow) -> void
     {
@@ -521,6 +593,12 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
             pflow.stop();
             return;
         }
+        // End of this round only: the source is not exhausted, the caller starts the next.
+        if (round_reads >= round_limit) {
+            pflow.stop();
+            return;
+        }
+        ++round_reads;
         auto& slot = slots[pflow.line()];
         slot.state = slot_state::empty;
         slot.prepared.reset();
@@ -595,6 +673,15 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
 
         auto& prep = *slot.prepared;
 
+        if (indexed_mode) {
+            chunk.push_back(std::move(prep.game_row));
+            chunk_offsets.push_back(slot.game_start_offset);
+            chunk_end_offset = slot.next_game_offset;
+            slot.prepared.reset();
+            slot.state = slot_state::empty;
+            return;
+        }
+
         auto ins = raw_mode ? db_.writer().insert_raw(prep.game_row) : db_.writer().insert(prep.game_row);
         if (!ins) {
             if (ins.error() == motif::db::error_code::duplicate) {
@@ -666,19 +753,46 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
         slot.state = slot_state::empty;
     };
 
-    tf::Taskflow taskflow;  // NOLINT(misc-include-cleaner)
-    tf::Pipeline pipeline {
-        // NOLINT(misc-include-cleaner)
-        config.num_lines,
-        tf::Pipe {tf::PipeType::SERIAL, std::move(stage0)},
-        tf::Pipe {tf::PipeType::PARALLEL, std::move(stage1)},
-        tf::Pipe {tf::PipeType::SERIAL, std::move(stage2)},
-    };
-
-    taskflow.composed_of(pipeline);
+    // The pipeline stages run on executor threads while this thread, which owns the
+    // manager's (recursive) generation lock, waits for them: a stage must never call a
+    // manager method that takes that lock, or it would wait on this thread forever.
+    // Raw and checked ingest write through the connection directly and run as one
+    // round. Indexed ingest commits through database_manager::append_games(), so each
+    // round only prepares up to batch_size games and this thread appends them between
+    // rounds, holding the lock itself.
     auto const ingest_started = std::chrono::steady_clock::now();
     tf::Executor executor {config.num_workers};  // NOLINT(misc-include-cleaner)
-    executor.run(taskflow).wait();
+    auto run_round = [&]() -> void
+    {
+        round_reads = 0;
+        tf::Taskflow taskflow;  // NOLINT(misc-include-cleaner)
+        tf::Pipeline pipeline {
+            // NOLINT(misc-include-cleaner)
+            config.num_lines,
+            tf::Pipe {tf::PipeType::SERIAL, [&](tf::Pipeflow& pflow) -> void { stage0(pflow); }},
+            tf::Pipe {tf::PipeType::PARALLEL, [&](tf::Pipeflow& pflow) -> void { stage1(pflow); }},
+            tf::Pipe {tf::PipeType::SERIAL, [&](tf::Pipeflow& pflow) -> void { stage2(pflow); }},
+        };
+        taskflow.composed_of(pipeline);
+        executor.run(taskflow).wait();
+    };
+
+    for (;;) {
+        run_round();
+        if (!indexed_mode || (fatal_error.has_value() && *fatal_error != error_code::eof)) {
+            break;
+        }
+        // Games still pending when the source ends or a cancel lands are committed,
+        // exactly as the raw path commits its final partial batch.
+        if (!flush_indexed_chunk()) {
+            fatal_error = error {error_code::io_failure};
+            break;
+        }
+        write_progress_checkpoint();
+        if (eof_reached) {
+            break;
+        }
+    }
 
     if (fatal_error.has_value() && *fatal_error != error_code::eof) {
         rollback_sqlite_batch();
@@ -740,14 +854,22 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
         };
     }
 
-    if (config.build_position_postings_after_import && !db_.dir().empty()) {
+    auto const build_postings = config.build_position_postings_after_import && !indexed_mode;
+    if (build_postings && !db_.dir().empty()) {
         phase_.store(import_phase::rebuilding, std::memory_order_relaxed);
         if (auto postings_res = db_.rebuild_position_postings(&position_postings_metrics); !postings_res) {
             return tl::unexpected {error_code::io_failure};
         }
     }
 
-    if (config.build_opening_tree_index_after_import) {
+    // An indexed bundle's tree, when present, was already extended by every
+    // append; it is built only when the bundle had none (or an unusable one).
+    auto build_tree = config.build_opening_tree_index_after_import;
+    if (build_tree && indexed_mode) {
+        auto const status = db_.derived_index_status();
+        build_tree = !status || !status->tree_usable;
+    }
+    if (build_tree) {
         phase_.store(import_phase::rebuilding, std::memory_order_relaxed);
         if (auto index_res = db_.rebuild_opening_tree_index(&opening_tree_index_metrics); !index_res) {
             return tl::unexpected {error_code::io_failure};
@@ -768,12 +890,10 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
         .duplicates_removed = duplicates_removed,
         .ingest_elapsed = ingest_elapsed,
         .dedup_elapsed = dedup_elapsed,
-        .position_postings_metrics = config.build_position_postings_after_import
-            ? std::optional<motif::db::position_postings_build_metrics> {position_postings_metrics}
-            : std::optional<motif::db::position_postings_build_metrics> {},
-        .opening_tree_index_metrics = config.build_opening_tree_index_after_import
-            ? std::optional<motif::db::opening_tree_index_build_metrics> {opening_tree_index_metrics}
-            : std::optional<motif::db::opening_tree_index_build_metrics> {},
+        .position_postings_metrics = build_postings ? std::optional<motif::db::position_postings_build_metrics> {position_postings_metrics}
+                                                    : std::optional<motif::db::position_postings_build_metrics> {},
+        .opening_tree_index_metrics = build_tree ? std::optional<motif::db::opening_tree_index_build_metrics> {opening_tree_index_metrics}
+                                                 : std::optional<motif::db::opening_tree_index_build_metrics> {},
         .elapsed = elapsed,
     };
 }

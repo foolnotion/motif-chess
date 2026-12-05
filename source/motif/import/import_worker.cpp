@@ -99,7 +99,8 @@ import_worker::import_worker(motif::db::database_manager& database) noexcept
 {
 }
 
-auto import_worker::process(pgn::game const& pgn_game) -> result<process_result>
+auto import_worker::process(pgn::game const& pgn_game, std::optional<motif::db::game_provenance> const& provenance)
+    -> result<process_result>
 {
     auto const generation_lock = db_.lock_generation();
     if (pgn_game.moves.empty()) {
@@ -127,9 +128,13 @@ auto import_worker::process(pgn::game const& pgn_game) -> result<process_result>
     }
 
     db_game.moves = std::move(encoded_moves);
+    if (provenance) {
+        db_game.provenance = *provenance;
+    }
 
-    // Insert into SQLite game store
-    auto insert_res = db_.writer().insert(db_game);
+    // Insert through the manager: the row (with its provenance) and the mutation
+    // sequence advance commit together.
+    auto insert_res = db_.insert_game(db_game);
     if (!insert_res) {
         if (insert_res.error() == motif::db::error_code::duplicate) {
             return tl::unexpected {error_code::duplicate};

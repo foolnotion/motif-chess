@@ -219,7 +219,7 @@ struct elo_bucket_counts
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- occurrence filtering and zero-fill preserve SQL aggregation semantics.
 auto postings_elo_distribution(game_store const& store,
-                               position_postings const& postings,
+                               postings_segment_set const& postings,
                                zobrist_hash const hash,
                                std::vector<game_id> allowed_game_ids,
                                int const bucket_width) -> result<std::vector<elo_distribution_row>>
@@ -308,7 +308,7 @@ struct filtered_edge_aggregate
 
 // NOLINTBEGIN(readability-function-cognitive-complexity) -- two replay passes preserve separate direct-edge and child-visit dedup domains.
 auto postings_filtered_opening_stats(game_store const& store,
-                                     position_postings const& postings,
+                                     postings_segment_set const& postings,
                                      zobrist_hash const root_hash,
                                      std::vector<game_id> allowed_game_ids,
                                      bool const global_child_frequency = false) -> result<std::vector<opening_stat_agg_row>>
@@ -1360,8 +1360,23 @@ auto database_manager::insert_game(game const& src_game) -> result<game_id>
     if (!store_) {
         return tl::unexpected {error_code::io_failure};
     }
-    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- store_ presence is checked at function entry.
-    return store_->insert(src_game);
+    if (sqlite3_get_autocommit(conn_) == 0) {
+        if (src_game.moves.size() > std::numeric_limits<std::uint16_t>::max() || !narrow_elo(src_game.white.elo)
+            || !narrow_elo(src_game.black.elo))
+        {
+            return tl::unexpected {error_code::invalid_argument};
+        }
+        return store_->insert(src_game);
+    }
+    auto appended = append_games(std::span<game const> {&src_game, 1});
+    if (!appended) {
+        return tl::unexpected {appended.error()};
+    }
+    auto const& new_id = appended->front();
+    if (!new_id) {
+        return tl::unexpected {error_code::duplicate};
+    }
+    return *new_id;
 }
 
 auto database_manager::set_manual_game_provenance(game_id const game_key,
@@ -1610,9 +1625,9 @@ auto database_manager::apply_canonical_edit(canonical_edit_steps const& edit,
 }
 
 void database_manager::install_snapshot(db_manifest next,
-                                        std::optional<position_postings> postings,
+                                        std::optional<postings_segment_set> postings,
                                         std::optional<composite_opening_tree> tree,
-                                        position_metadata_slot const* const metadata_slot) noexcept
+                                        postings_segment_slot const* const metadata_slot) noexcept
 {
     auto const generation = next.publication_generation;
     // Post-commit: the hooks here can only crash or be observed.
@@ -1756,11 +1771,11 @@ constexpr auto chain_resident_cap = max_chain_resident_bytes;
 
 struct loaded_snapshot_readers
 {
-    std::optional<position_postings> postings;
+    std::optional<postings_segment_set> postings;
     std::optional<composite_opening_tree> tree;
     bool metadata_chain_invalid {false};
     // Set only when the segment verified but its metadata chain did not.
-    std::optional<position_postings> baseline;
+    std::optional<postings_segment_set> baseline;
 };
 
 // Loads, verifies and merges the metadata chain into one sorted override list.
@@ -1770,7 +1785,7 @@ struct loaded_snapshot_readers
 // memory) and the active runs' decoded size is capped.
 auto load_metadata_overlay(std::filesystem::path const& dir,
                            postings_metadata_chain const& chain,
-                           postings_segment const& segment,
+                           std::uint64_t const document_count,
                            metadata_artifact_identity const& identity) -> result<std::vector<position_metadata_after_image>>
 {
     auto loaded = std::vector<metadata_artifact> {};
@@ -1784,11 +1799,11 @@ auto load_metadata_overlay(std::filesystem::path const& dir,
                                                                               .kind = kind,
                                                                               .from_exclusive_seq = descriptor.from_exclusive_seq,
                                                                               .to_inclusive_seq = descriptor.to_inclusive_seq,
-                                                                              .max_records = segment.document_count});
+                                                                              .max_records = document_count});
         if (!artifact) {
             return tl::unexpected {artifact.error()};
         }
-        if (artifact->records.size() > segment.document_count) {
+        if (artifact->records.size() > document_count) {
             return tl::unexpected {error {error_code::io_failure, "metadata artifact holds more records than documents"}};
         }
         if (kind == metadata_artifact_kind::run) {
@@ -1871,47 +1886,46 @@ auto load_snapshot_readers(std::filesystem::path const& dir, db_manifest const& 
     -> loaded_snapshot_readers
 {
     auto outcome = loaded_snapshot_readers {};
-    auto const* segment = manifest.postings();
-    if (segment == nullptr || !manifest.covered_mutation_seq || *manifest.covered_mutation_seq != current_mutation_seq) {
+    if (manifest.payload.segments.empty() || !manifest.covered_mutation_seq || *manifest.covered_mutation_seq != current_mutation_seq) {
         return outcome;
     }
-    if (!artifact_matches(dir, segment->artifact)) {
-        return outcome;
+    auto readers = std::vector<position_postings> {};
+    readers.reserve(manifest.payload.segments.size());
+    auto document_count = std::uint64_t {0};
+    for (auto const& segment : manifest.payload.segments) {
+        if (!artifact_matches(dir, segment.artifact) || segment.document_count > std::numeric_limits<std::uint64_t>::max() - document_count)
+        {
+            return outcome;
+        }
+        auto reader = position_postings {dir / segment.artifact.filename};
+        if (!reader.open() || reader.indexed_game_count() != segment.document_count) {
+            return outcome;
+        }
+        document_count += segment.document_count;
+        readers.push_back(std::move(reader));
     }
-    auto postings = position_postings {dir / segment->artifact.filename};
-    if (!postings.open() || postings.indexed_game_count() != segment->document_count) {
+    auto postings = postings_segment_set::create(std::move(readers));
+    if (!postings) {
         return outcome;
     }
     auto const bundle_id = identity_from_hex(manifest.payload.bundle.id);
     if (!bundle_id) {
         return outcome;
     }
-
-    if (!manifest.payload.metadata.empty()) {
+    if (manifest.payload.metadata.has_patches()) {
         auto overlay =
             load_metadata_overlay(dir,
                                   manifest.payload.metadata,
-                                  *segment,
+                                  document_count,
                                   metadata_artifact_identity {.bundle_id = *bundle_id, .index_semantics = index_semantics_version});
-        // Never serve the embedded baseline as if it were current, and never
-        // apply only a surviving suffix: a bad chain disables postings.
-        // The live count after the tombstones must be the snapshot's canonical count.
-        if (!overlay || !postings.apply_metadata_overlay(*overlay) || postings.indexed_game_count() != manifest.canonical_game_count) {
+        if (!overlay || !postings->apply_metadata_overlay(*overlay)) {
             outcome.metadata_chain_invalid = true;
-            // apply_metadata_overlay is all-or-nothing, so the reader is still
-            // the pure baseline when only the overlay failed.
-            if (overlay) {
-                postings = position_postings {dir / segment->artifact.filename};
-                if (!postings.open()) {
-                    return outcome;
-                }
-            }
-            outcome.baseline = std::move(postings);
-        } else {
-            outcome.postings = std::move(postings);
+            outcome.baseline = std::move(*postings);
+        } else if (postings->indexed_game_count() == manifest.canonical_game_count) {
+            outcome.postings = std::move(*postings);
         }
-    } else {
-        outcome.postings = std::move(postings);
+    } else if (postings->indexed_game_count() == manifest.canonical_game_count) {
+        outcome.postings = std::move(*postings);
     }
 
     auto const* tree = manifest.tree();
@@ -2018,13 +2032,14 @@ auto io_failure_because(char const* const what) -> tl::unexpected<error>
 }
 
 // Removes a failed attempt's staged files; a renamed one also loses its final
-// name.
+// name. `installed` may be shorter than `staged`: files past its end were never
+// renamed.
 void remove_staged_files(std::vector<staged_derived_artifact> const& staged, std::vector<bool> const& installed) noexcept
 {
     std::error_code fs_err;
     for (std::size_t index = 0; index < staged.size(); ++index) {
         std::filesystem::remove(staged[index].staging_path, fs_err);
-        if (installed[index]) {
+        if (index < installed.size() && installed[index]) {
             fs_err.clear();
             std::filesystem::remove(staged[index].final_path, fs_err);
         }
@@ -2155,6 +2170,8 @@ auto validate_postings_candidate(std::filesystem::path const& path, std::uint64_
     }
     return {};
 }
+
+auto require_free_space(std::uint64_t needed_bytes, std::filesystem::path const& dir, std::uint64_t generation) -> result<void>;
 
 // The staged tree file must open and aggregate exactly the canonical games.
 auto validate_tree_candidate(std::filesystem::path const& path, std::uint64_t const game_count) -> result<void>
@@ -2422,7 +2439,7 @@ auto database_manager::publish_prepared(snapshot_payload payload,
 // lockstep with the verified baseline, require identical membership, write the
 // differences as one sparse checkpoint at the current sequence and FULL-publish
 // it. No chess move is replayed.
-auto database_manager::repair_metadata_chain(position_postings baseline) -> result<void>
+auto database_manager::repair_metadata_chain(postings_segment_set baseline) -> result<void>
 {
     auto const lock = std::scoped_lock {generation_mutex_};
     if (dir_.empty() || !store_ || store_->has_pending_canonical_change() || sqlite3_get_autocommit(conn_) == 0) {
@@ -2435,7 +2452,7 @@ auto database_manager::repair_metadata_chain(position_postings baseline) -> resu
     }
     auto const bundle_id = identity_from_hex(manifest_.payload.bundle.id);
     if (segment == nullptr || !bundle_id || !manifest_.covered_mutation_seq || *manifest_.covered_mutation_seq != *seq
-        || segment->source_mutation_seq >= *seq)
+        || baseline.segment_count() != 1 || segment->source_mutation_seq >= *seq)
     {
         return tl::unexpected {error {error_code::invalid_argument, "metadata chain repair does not apply"}};
     }
@@ -2634,7 +2651,10 @@ auto database_manager::rebuild_position_postings(position_postings_build_metrics
     if (auto open_res = live_reader.open(); !open_res) {
         return tl::unexpected {open_res.error()};
     }
-
+    auto live_set = postings_segment_set::create(std::move(live_reader));
+    if (!live_set) {
+        return tl::unexpected {live_set.error()};
+    }
     // Prepare everything the commit and the install need before the commit: the
     // new payload (bundle identity preserved, one postings segment, the tree
     // only if it is already valid at this exact sequence) and its checksum.
@@ -2675,7 +2695,7 @@ auto database_manager::rebuild_position_postings(position_postings_build_metrics
     }
     cleanup.release();
 
-    install_snapshot(std::move(*next), std::move(live_reader), std::nullopt);
+    install_snapshot(std::move(*next), std::move(*live_set), std::nullopt);
     mirror_manifest();
     collect_garbage();
     return {};
@@ -2786,7 +2806,7 @@ auto database_manager::rebuild_opening_tree_index(opening_tree_index_build_metri
     return {};
 }
 
-auto database_manager::usable_postings() const -> result<position_postings const*>
+auto database_manager::usable_postings() const -> result<postings_segment_set const*>
 {
     if (auto usable = require_postings_usable(); !usable) {
         return tl::unexpected {usable.error()};
@@ -2880,7 +2900,7 @@ auto require_free_space(std::uint64_t const needed_bytes, std::filesystem::path 
     if (fs_err) {
         return tl::unexpected {error {error_code::io_failure, "could not determine the free disk space"}};
     }
-    if (info.available < needed_bytes + margin_bytes) {
+    if (needed_bytes > info.available || info.available - needed_bytes < margin_bytes) {
         return tl::unexpected {error {error_code::io_failure, "not enough free disk space for the edit's artifacts"}};
     }
     return {};
@@ -2901,10 +2921,10 @@ struct database_manager::indexed_patch_context
     // The metadata after-image of the edit: the corrected values, or the
     // tombstone of a removal.
     position_metadata_after_image image {};
-    position_metadata_slot slot {};
+    postings_segment_slot slot {};
     // The installed postings reader, set by begin_indexed_edit once it has checked
     // that one is installed.
-    position_postings const* postings {nullptr};
+    postings_segment_set const* postings {nullptr};
     patch_report report {};
     // The child-frequency mode the edit's tree is published in (a removal needs
     // the postings mode) and the canonical game count the snapshot stamps.
@@ -2944,7 +2964,8 @@ auto database_manager::begin_indexed_edit(indexed_patch_context& ctx, derived_in
     ctx.base_seq = base_seq;
     ctx.to_seq = base_seq + 1U;
     ctx.generation = manifest_.publication_generation + 1U;
-    ctx.segment_source_seq = segment->source_mutation_seq;
+    ctx.segment_source_seq =
+        std::ranges::min_element(manifest_.payload.segments, {}, &postings_segment::source_mutation_seq)->source_mutation_seq;
     ctx.tree_usable = status.tree_usable;
     ctx.bundle_id = *bundle_id;
     ctx.postings = &*position_postings_;
@@ -3090,7 +3111,7 @@ namespace
 // edge keeps its extrema) or was the edge's only game (the edge disappears).
 // `scans` counts the postings scans made.
 auto removal_edge_extrema(composite_opening_tree const& tree,
-                          position_postings const& postings,
+                          postings_segment_set const& postings,
                           game_id const removed,
                           game_tree_edge const& edge,
                           std::uint64_t& scans) -> result<std::optional<tree_exact_extrema>>
@@ -3303,8 +3324,11 @@ auto database_manager::stage_patch_metadata(indexed_patch_context& ctx) -> resul
         return {};
     }
 
-    auto chain =
-        load_metadata_chain_artifacts(dir_, manifest_.payload.metadata, ctx.metadata_identity, manifest_.postings()->document_count);
+    auto document_count = std::uint64_t {0};
+    for (auto const& segment : manifest_.payload.segments) {
+        document_count += segment.document_count;
+    }
+    auto chain = load_metadata_chain_artifacts(dir_, manifest_.payload.metadata, ctx.metadata_identity, document_count);
     if (!chain) {
         return tl::unexpected {chain.error()};
     }
@@ -3384,6 +3408,790 @@ auto database_manager::stage_folded_tree(indexed_patch_context& ctx, tree_descri
     return {};
 }
 
+// ── Postings compaction ──────────────────────────────────────────────────────
+
+namespace
+{
+
+using checksum_pair = std::pair<std::uint64_t, std::uint64_t>;
+
+// The adjacent segments one compaction merges.
+struct compaction_window
+{
+    std::size_t first {};
+    std::size_t fan_in {};
+    std::uint64_t bytes {};
+};
+
+// Segments merged per compaction; fewer when the chain is shorter.
+constexpr auto compaction_fan_in = std::size_t {4};
+
+auto window_encoded_bytes(std::vector<postings_segment> const& segments, compaction_window const& window) -> result<std::uint64_t>
+{
+    auto bytes = std::uint64_t {0};
+    for (auto const& segment : std::span {segments}.subspan(window.first, window.fan_in)) {
+        auto const size = segment.artifact.size_bytes;
+        if (size > std::numeric_limits<std::uint64_t>::max() - bytes) {
+            return io_failure_because("postings size overflow during compaction admission");
+        }
+        bytes += size;
+    }
+    return bytes;
+}
+
+// The window of adjacent segments with the smallest encoded size.
+auto choose_compaction_window(std::vector<postings_segment> const& segments) -> result<compaction_window>
+{
+    auto best = compaction_window {
+        .first = 0, .fan_in = std::min(segments.size(), compaction_fan_in), .bytes = std::numeric_limits<std::uint64_t>::max()};
+    for (auto begin = std::size_t {0}; begin + best.fan_in <= segments.size(); ++begin) {
+        auto const bytes = window_encoded_bytes(segments, compaction_window {.first = begin, .fan_in = best.fan_in, .bytes = 0});
+        if (!bytes) {
+            return tl::unexpected {bytes.error()};
+        }
+        if (*bytes < best.bytes) {
+            best.first = begin;
+            best.bytes = *bytes;
+        }
+    }
+    return best;
+}
+
+auto window_sources(postings_segment_set const& postings, compaction_window const& window) -> std::vector<position_postings const*>
+{
+    auto sources = std::vector<position_postings const*> {};
+    sources.reserve(window.fan_in);
+    for (auto index = window.first; index < window.first + window.fan_in; ++index) {
+        sources.push_back(&postings.segment(index));
+    }
+    return sources;
+}
+
+// The merged segment file: build, validate and install it, with the fault points
+// of every step. Returns {size, checksum}.
+auto build_merged_postings(std::filesystem::path const& dir,
+                           staged_artifact& artifact,
+                           position_postings_merge_plan const& plan,
+                           std::uint64_t const generation) -> result<checksum_pair>
+{
+    constexpr auto kind = fault::artifact_kind::postings;
+    if (injected(fault::point::before_build, kind, generation)) {
+        return io_failure_because("injected failure before compaction");
+    }
+    if (auto merged = position_postings::merge(plan, artifact.staging_path); !merged) {
+        return tl::unexpected {merged.error()};
+    }
+    if (injected(fault::point::after_build, kind, generation)) {
+        return io_failure_because("injected failure after compaction");
+    }
+    if (injected(fault::point::before_artifact_validation, kind, generation)) {
+        return io_failure_because("injected failure before compaction validation");
+    }
+    if (auto valid = validate_postings_candidate(artifact.staging_path, plan.live_game_count()); !valid) {
+        return tl::unexpected {valid.error()};
+    }
+    if (injected(fault::point::after_artifact_validation, kind, generation)) {
+        return io_failure_because("injected failure after compaction validation");
+    }
+    return install_built_artifact(dir, artifact, kind, generation);
+}
+
+// The manifest entry of a freshly installed postings file. The caller sets the
+// coverage fields (source_mutation_seq, document_count).
+auto describe_postings_segment(staged_artifact const& artifact, checksum_pair const& sums) -> postings_segment
+{
+    return postings_segment {.artifact = {.id = artifact.id,
+                                          .filename = artifact.filename,
+                                          .format = std::string {postings_format_name},
+                                          .format_version = position_postings_format_version,
+                                          .size_bytes = sums.first,
+                                          .checksum = sums.second},
+                             .source_mutation_seq = 0,
+                             .document_count = 0,
+                             .min_content_revision = 1,
+                             .max_content_revision = 1};
+}
+
+// The metadata after-images that the merged documents do not absorb: those of
+// documents outside every merged source.
+auto surviving_metadata_overrides(std::filesystem::path const& dir,
+                                  snapshot_payload const& payload,
+                                  std::span<position_postings const* const> const sources)
+    -> result<std::vector<position_metadata_after_image>>
+{
+    auto overrides = std::vector<position_metadata_after_image> {};
+    if (!payload.metadata.has_patches()) {
+        return overrides;
+    }
+    auto const identity = identity_from_hex(payload.bundle.id);
+    if (!identity) {
+        return io_failure_because("the bundle identity is invalid");
+    }
+    auto document_count = std::uint64_t {0};
+    for (auto const& segment : payload.segments) {
+        document_count += segment.document_count;
+    }
+    auto overlay = load_metadata_overlay(dir,
+                                         payload.metadata,
+                                         document_count,
+                                         metadata_artifact_identity {.bundle_id = *identity, .index_semantics = index_semantics_version});
+    if (!overlay) {
+        return tl::unexpected {overlay.error()};
+    }
+    for (auto const& image : *overlay) {
+        auto const merged = std::ranges::any_of(
+            sources, [&image](position_postings const* const source) -> bool { return source->has_document(image.id); });
+        if (!merged) {
+            overrides.push_back(image);
+        }
+    }
+    return overrides;
+}
+
+// The oldest sequence any segment's embedded metadata is exact at, capped by `ceiling`.
+auto oldest_source_seq(std::vector<postings_segment> const& segments, std::uint64_t const ceiling) -> std::uint64_t
+{
+    auto oldest = ceiling;
+    for (auto const& segment : segments) {
+        oldest = std::min(oldest, segment.source_mutation_seq);
+    }
+    return oldest;
+}
+
+void replace_segment_window(std::vector<postings_segment>& segments, compaction_window const& window, postings_segment replacement)
+{
+    auto const begin = segments.begin() + static_cast<std::ptrdiff_t>(window.first);
+    auto const end = begin + static_cast<std::ptrdiff_t>(window.fan_in);
+    segments.insert(segments.erase(begin, end), std::move(replacement));
+}
+
+// Renames the staged files of `next` into place after proving they are exactly
+// what `next` newly references.
+auto install_new_artifacts(std::filesystem::path const& dir,
+                           std::vector<staged_derived_artifact> const& staged,
+                           std::vector<bool>& installed,
+                           db_manifest const& next,
+                           snapshot_payload const& current,
+                           fault::artifact_kind const kind,
+                           std::uint64_t const generation) -> result<void>
+{
+    installed.assign(staged.size(), false);
+    if (auto verified = verify_staged_artifacts(staged, next, current); !verified) {
+        return verified;
+    }
+    return install_staged_artifacts(dir, staged, installed, kind, generation);
+}
+
+// The candidate postings set with the window replaced by the installed merge.
+auto open_compacted_snapshot(postings_segment_set const& postings,
+                             std::filesystem::path const& path,
+                             compaction_window const& window,
+                             std::uint64_t const game_count) -> result<postings_segment_set>
+{
+    auto reader = position_postings {path};
+    if (auto opened = reader.open(); !opened) {
+        return tl::unexpected {opened.error()};
+    }
+    auto candidate = postings.with_replaced(window.first, window.fan_in, std::move(reader));
+    if (!candidate || candidate->indexed_game_count() != game_count) {
+        return io_failure_because("the compacted snapshot did not verify");
+    }
+    return candidate;
+}
+
+}  // namespace
+
+auto database_manager::stage_compaction_metadata(indexed_patch_context& ctx, std::vector<position_metadata_after_image> overrides)
+    -> result<void>
+{
+    // base_seq is the oldest sequence the merged segments' metadata is exact at;
+    // to_seq the snapshot's coverage.
+    auto& metadata = ctx.payload.metadata;
+    metadata = {};
+    if (overrides.empty()) {
+        if (ctx.base_seq < ctx.to_seq) {
+            metadata.quiet.push_back(sequence_interval {.from_exclusive_seq = ctx.base_seq, .to_inclusive_seq = ctx.to_seq});
+        }
+        return {};
+    }
+    if (ctx.base_seq >= ctx.to_seq) {
+        return io_failure_because("compaction metadata has no baseline interval");
+    }
+    auto const identity = identity_from_hex(manifest_.payload.bundle.id);
+    if (!identity) {
+        return io_failure_because("the bundle identity is invalid");
+    }
+    auto staged = reserve_derived_artifact(derived_artifact_family::postings_metadata);
+    if (!staged) {
+        return tl::unexpected {staged.error()};
+    }
+    ctx.staged_files.push_back(std::move(*staged));
+    auto const& file = ctx.staged_files.back();
+    auto const checkpoint = metadata_artifact {.identity = {.bundle_id = *identity, .index_semantics = index_semantics_version},
+                                               .kind = metadata_artifact_kind::checkpoint,
+                                               .from_exclusive_seq = ctx.base_seq,
+                                               .to_inclusive_seq = ctx.to_seq,
+                                               .records = std::move(overrides),
+                                               .encoded_bytes = 0};
+    if (auto written = write_metadata_artifact(file.staging_path, checkpoint); !written) {
+        return tl::unexpected {written.error()};
+    }
+    auto descriptor = seal_derived_artifact(file, derived_artifact_family::postings_metadata);
+    if (!descriptor) {
+        return tl::unexpected {descriptor.error()};
+    }
+    metadata.checkpoint =
+        patch_run_descriptor {.artifact = std::move(*descriptor), .from_exclusive_seq = ctx.base_seq, .to_inclusive_seq = ctx.to_seq};
+    return {};
+}
+
+auto database_manager::compact_position_postings() -> result<void>
+{
+    constexpr auto kind = fault::artifact_kind::postings;
+    auto const lock = std::scoped_lock {generation_mutex_};
+    auto const usable = usable_postings();
+    if (!usable) {
+        return tl::unexpected {usable.error()};
+    }
+    auto const& postings = **usable;
+    if (sqlite3_get_autocommit(conn_) == 0) {
+        return tl::unexpected {error_code::invalid_argument};
+    }
+    if (postings.segment_count() == 1 && postings.retired_game_count() == 0 && !manifest_.payload.metadata.has_patches()) {
+        return {};
+    }
+    auto const gate = begin_publication();
+    if (!gate) {
+        return tl::unexpected {gate.error()};
+    }
+    auto const window = choose_compaction_window(manifest_.payload.segments);
+    if (!window) {
+        return tl::unexpected {window.error()};
+    }
+    if (auto admitted = require_free_space(window->bytes, dir_, gate->generation); !admitted) {
+        return tl::unexpected {admitted.error()};
+    }
+    auto const sources = window_sources(postings, *window);
+    auto plan = position_postings::prepare_merge(sources);
+    if (!plan) {
+        return tl::unexpected {plan.error()};
+    }
+    auto reserved = reserve_staged_artifact(dir_, postings_artifact_prefix);
+    if (!reserved) {
+        return tl::unexpected {reserved.error()};
+    }
+    auto artifact = std::move(*reserved);
+    auto cleanup = attempt_cleanup {artifact};
+    note_created_path(artifact.staging_path);
+    note_created_path(artifact.final_path);
+    auto const checksum = build_merged_postings(dir_, artifact, *plan, gate->generation);
+    if (!checksum) {
+        return tl::unexpected {checksum.error()};
+    }
+    auto overrides = surviving_metadata_overrides(dir_, manifest_.payload, sources);
+    if (!overrides) {
+        return tl::unexpected {overrides.error()};
+    }
+
+    auto ctx = indexed_patch_context {};
+    ctx.to_seq = gate->mutation_seq;
+    ctx.payload = manifest_.payload;
+    auto segment = describe_postings_segment(artifact, *checksum);
+    segment.source_mutation_seq = gate->mutation_seq;
+    segment.document_count = plan->live_game_count();
+    replace_segment_window(ctx.payload.segments, *window, std::move(segment));
+    ctx.base_seq = oldest_source_seq(ctx.payload.segments, gate->mutation_seq);
+    auto installed = std::vector<bool> {};
+    auto metadata_cleanup = scope_exit {[&ctx, &installed]() noexcept -> void { remove_staged_files(ctx.staged_files, installed); }};
+    if (auto staged = stage_compaction_metadata(ctx, std::move(*overrides)); !staged) {
+        return tl::unexpected {staged.error()};
+    }
+    auto next = build_manifest(gate->generation, gate->mutation_seq, gate->game_count, std::move(ctx.payload));
+    if (!next) {
+        return tl::unexpected {next.error()};
+    }
+    if (auto placed = install_new_artifacts(dir_, ctx.staged_files, installed, *next, manifest_.payload, kind, gate->generation); !placed) {
+        return tl::unexpected {placed.error()};
+    }
+    auto candidate = open_compacted_snapshot(postings, artifact.final_path, *window, gate->game_count);
+    if (!candidate) {
+        return tl::unexpected {candidate.error()};
+    }
+    auto unknown = false;
+    if (auto committed = commit_snapshot(*next, gate->mutation_seq, publication_kind::postings, unknown); !committed) {
+        if (unknown) {
+            cleanup.release();
+            metadata_cleanup.release();
+        }
+        return tl::unexpected {committed.error()};
+    }
+    cleanup.release();
+    metadata_cleanup.release();
+    candidate->promote();
+    install_snapshot(std::move(*next), std::move(*candidate), std::nullopt);
+    mirror_manifest();
+    collect_garbage();
+    return {};
+}
+
+// ── Incremental append ───────────────────────────────────────────────────────
+
+namespace
+{
+
+constexpr auto append_artifact_kind = fault::artifact_kind::edit;
+// Each position of a game (every ply and the root) costs at most this many
+// encoded postings bytes.
+constexpr auto postings_bytes_per_position = std::uint64_t {32};
+// An append that would grow the chain past this many segments compacts it first.
+constexpr auto hard_segment_limit = std::size_t {16};
+
+// The sequences a snapshot-bearing COMMIT stamps.
+struct commit_stamp
+{
+    std::uint64_t mutation_seq {};
+    std::uint64_t generation {};
+};
+
+// What a canonical insert batch accepted.
+struct batch_insertions
+{
+    // Per input game: its id, or nullopt for a duplicate.
+    std::vector<std::optional<game_id>> ids;
+    // Input positions of the accepted games, and their ids in the same order.
+    std::vector<std::size_t> accepted;
+    std::vector<game_id> accepted_ids;
+};
+
+auto is_appendable(game const& candidate) -> bool
+{
+    return candidate.moves.size() <= std::numeric_limits<std::uint16_t>::max() && narrow_elo(candidate.white.elo).has_value()
+        && narrow_elo(candidate.black.elo).has_value();
+}
+
+// Inserts every game through the batch writer; a duplicate is skipped.
+auto insert_batch_games(game_writer& batch, std::span<game const> const games) -> result<batch_insertions>
+{
+    auto inserted = batch_insertions {.ids = std::vector<std::optional<game_id>>(games.size()), .accepted = {}, .accepted_ids = {}};
+    for (auto index = std::size_t {0}; index < games.size(); ++index) {
+        auto const added = batch.insert(games[index]);
+        if (!added) {
+            if (added.error() == error_code::duplicate) {
+                continue;
+            }
+            return tl::unexpected {added.error()};
+        }
+        inserted.ids[index] = *added;
+        inserted.accepted.push_back(index);
+        inserted.accepted_ids.push_back(*added);
+    }
+    return inserted;
+}
+
+// A stale baseline cannot be extended, but canonical writes remain available,
+// as with removal. The writer batch keeps duplicates and failures atomic and
+// leaves coverage stale until an explicit rebuild.
+auto append_canonical_only(game_store& canonical, std::span<game const> const games) -> result<std::vector<std::optional<game_id>>>
+{
+    auto& batch = canonical.writer();
+    if (auto begun = batch.begin_transaction(transaction_mode::immediate); !begun) {
+        return tl::unexpected {begun.error()};
+    }
+    auto rollback = scope_exit {[&canonical]() noexcept -> void { canonical.rollback_transaction(); }};
+    auto inserted = insert_batch_games(batch, games);
+    if (!inserted) {
+        return tl::unexpected {inserted.error()};
+    }
+    if (!inserted->accepted.empty()) {
+        if (auto committed = batch.commit_transaction(); !committed) {
+            return tl::unexpected {committed.error()};
+        }
+        rollback.release();
+    }
+    return std::move(inserted->ids);
+}
+
+auto require_append_headroom(db_manifest const& installed, std::uint64_t const mutation_seq) -> result<void>
+{
+    constexpr auto int64_max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+    if (installed.publication_generation >= int64_max) {
+        return io_failure_because("publication generation exhausted");
+    }
+    if (mutation_seq >= int64_max - 1U) {
+        return io_failure_because("mutation sequence exhausted");
+    }
+    return {};
+}
+
+// FULL synchronous, then the canonical transaction the snapshot row rides in.
+auto begin_append_transaction(sqlite3* const conn, synchronous_guard& sync, game_writer& batch, std::uint64_t const generation)
+    -> result<void>
+{
+    if (auto entered = sync.enter(generation); !entered) {
+        return tl::unexpected {entered.error()};
+    }
+    if (injected(fault::point::before_snapshot_begin, append_artifact_kind, generation, conn)) {
+        return io_failure_because("injected failure before snapshot transaction");
+    }
+    return batch.begin_transaction(transaction_mode::immediate);
+}
+
+auto estimate_appended_postings_bytes(std::span<game const> const games, batch_insertions const& inserted) -> std::uint64_t
+{
+    auto estimated_bytes = std::uint64_t {0};
+    for (auto const index : inserted.accepted) {
+        estimated_bytes += (static_cast<std::uint64_t>(games[index].moves.size()) + 1U) * postings_bytes_per_position;
+    }
+    return estimated_bytes;
+}
+
+auto write_appended_postings(std::filesystem::path const& path, std::span<game const> const games, batch_insertions const& inserted)
+    -> result<void>
+{
+    auto builder = position_postings {path};
+    for (auto index = std::size_t {0}; index < inserted.accepted.size(); ++index) {
+        auto rows = position_postings::replay_rows(inserted.accepted_ids[index], games[inserted.accepted[index]]);
+        if (!rows) {
+            return tl::unexpected {rows.error()};
+        }
+        if (auto appended = builder.append(*rows); !appended) {
+            return tl::unexpected {appended.error()};
+        }
+    }
+    return builder.finalize();
+}
+
+// The appended segment file: build, validate and install it, with the fault
+// points of every step. Returns {size, checksum}.
+auto build_appended_postings(std::filesystem::path const& dir,
+                             staged_artifact& artifact,
+                             std::span<game const> const games,
+                             batch_insertions const& inserted,
+                             std::uint64_t const generation) -> result<checksum_pair>
+{
+    if (injected(fault::point::before_build, append_artifact_kind, generation)) {
+        return io_failure_because("injected failure before build");
+    }
+    if (auto written = write_appended_postings(artifact.staging_path, games, inserted); !written) {
+        return tl::unexpected {written.error()};
+    }
+    if (injected(fault::point::after_build, append_artifact_kind, generation)) {
+        return io_failure_because("injected failure after build");
+    }
+    if (injected(fault::point::before_artifact_validation, append_artifact_kind, generation)) {
+        return io_failure_because("injected failure before artifact validation");
+    }
+    if (auto valid = validate_postings_candidate(artifact.staging_path, inserted.accepted.size()); !valid) {
+        return tl::unexpected {valid.error()};
+    }
+    if (injected(fault::point::after_artifact_validation, append_artifact_kind, generation)) {
+        return io_failure_because("injected failure after artifact validation");
+    }
+    return install_built_artifact(dir, artifact, append_artifact_kind, generation);
+}
+
+// Coverage extends through the appended sequence without any metadata change.
+void extend_quiet_intervals(std::vector<sequence_interval>& quiet, sequence_interval const& added)
+{
+    if (!quiet.empty() && quiet.back().to_inclusive_seq == added.from_exclusive_seq) {
+        quiet.back().to_inclusive_seq = added.to_inclusive_seq;
+    } else {
+        quiet.push_back(added);
+    }
+}
+
+// The one tree run contributed by the appended games.
+template<typename Fetch>
+auto build_appended_tree_run(Fetch const& fetch_record,
+                             tree_patch_identity const& identity,
+                             std::span<game_id const> const accepted_ids,
+                             sequence_interval const& covered) -> result<tree_patch_run>
+{
+    auto builder = tree_patch_builder {identity};
+    for (auto const game_key : accepted_ids) {
+        auto const record = fetch_record(game_key);
+        if (!record) {
+            return tl::unexpected {record.error()};
+        }
+        auto added = builder.add_game_insertion(tree_game_state {.id = record->id,
+                                                                 .moves = record->moves,
+                                                                 .result = encode_result_code(record->result),
+                                                                 .white_elo = record->white_elo,
+                                                                 .black_elo = record->black_elo});
+        if (!added) {
+            return tl::unexpected {added.error()};
+        }
+    }
+    auto run = builder.build(covered.from_exclusive_seq, covered.to_inclusive_seq);
+    if (!run) {
+        return tl::unexpected {run.error()};
+    }
+    auto const encoded = encode_tree_patch_run(*run);
+    if (!encoded) {
+        return tl::unexpected {encoded.error()};
+    }
+    run->encoded_bytes = encoded->size();
+    return run;
+}
+
+// The candidate postings set with the installed file appended.
+auto open_appended_snapshot(postings_segment_set const& postings, std::filesystem::path const& path, std::uint64_t const game_count)
+    -> result<postings_segment_set>
+{
+    auto reader = position_postings {path};
+    if (auto opened = reader.open(); !opened) {
+        return tl::unexpected {opened.error()};
+    }
+    auto candidate = postings.with_appended(std::move(reader));
+    if (!candidate || candidate->indexed_game_count() != game_count) {
+        return io_failure_because("the appended snapshot did not verify");
+    }
+    return candidate;
+}
+
+// The canonical inserts are in the open transaction: advance the sequence once
+// and check that it moved to the stamped value.
+auto prepare_append_commit(sqlite3* const conn, game_writer& batch, commit_stamp const& stamp) -> result<void>
+{
+    auto prepared = batch.prepare_commit();
+    if (!prepared) {
+        return tl::unexpected {prepared.error()};
+    }
+    if (!prepared->advanced || prepared->mutation_seq != stamp.mutation_seq) {
+        return io_failure_because("the appended batch did not advance the expected sequence");
+    }
+    if (injected(fault::point::after_sequence_bump, append_artifact_kind, stamp.generation, conn)) {
+        return io_failure_because("injected failure after sequence advance");
+    }
+    return {};
+}
+
+// Writes the snapshot row and COMMITs. An ambiguous COMMIT is reconciled against
+// the stored row: success when it landed. outcome_unknown is set when even that
+// read failed, so the caller must keep its artifacts.
+auto commit_appended_snapshot(sqlite3* const conn, db_manifest const& next, commit_stamp const& stamp, bool& outcome_unknown)
+    -> result<void>
+{
+    if (auto replaced = replace_published_snapshot(conn, next, stamp.mutation_seq); !replaced) {
+        return tl::unexpected {replaced.error()};
+    }
+    if (injected(fault::point::after_snapshot_row_write, append_artifact_kind, stamp.generation, conn)) {
+        return io_failure_because("injected failure after snapshot row write");
+    }
+    auto const action = fault::inject(fault::point::before_sqlite_commit, append_artifact_kind, stamp.generation, conn);
+    if (action == fault::fault_action::fail_io) {
+        return io_failure_because("injected failure before COMMIT");
+    }
+    if (!execute_commit(conn, action)) {
+        return {};
+    }
+    auto failure = error {error_code::io_failure, sqlite3_errmsg(conn)};
+    if (sqlite3_get_autocommit(conn) == 0) {
+        return tl::unexpected {std::move(failure)};
+    }
+    auto const landed = snapshot_row_landed(conn, next, append_artifact_kind, stamp.generation);
+    if (!landed) {
+        outcome_unknown = true;
+        return tl::unexpected {std::move(failure)};
+    }
+    if (!*landed) {
+        return tl::unexpected {std::move(failure)};
+    }
+    return {};
+}
+
+}  // namespace
+
+auto database_manager::stage_appended_tree(indexed_patch_context& ctx,
+                                           derived_index_report const& status,
+                                           std::span<game_id const> const accepted_ids) -> result<void>
+{
+    if (!status.tree_usable) {
+        ctx.payload.tree.reset();
+        return {};
+    }
+    auto const identity = identity_from_hex(manifest_.payload.bundle.id);
+    auto const* const descriptor = manifest_.tree();
+    if (!identity || descriptor == nullptr || !composite_tree_ || !store_) {
+        return io_failure_because("the tree identity is unavailable");
+    }
+    ctx.live_tree = &*composite_tree_;
+    ctx.tree_mode = tree_child_frequency_mode::postings;
+    auto run = build_appended_tree_run([&canonical = *store_](game_id const game_key) -> result<replay_game_record>
+                                       { return canonical.get_replay_record(game_key); },
+                                       tree_patch_identity {.bundle_id = *identity,
+                                                            .index_semantics = index_semantics_version,
+                                                            .canonical_start_hash = opening_tree_start_hash(),
+                                                            .max_root_ply = descriptor->max_root_ply},
+                                       accepted_ids,
+                                       sequence_interval {.from_exclusive_seq = ctx.base_seq, .to_inclusive_seq = ctx.to_seq});
+    if (!run) {
+        return tl::unexpected {run.error()};
+    }
+    auto const admission =
+        classify_chain_growth(chain_limits_,
+                              ctx.live_tree->usage(),
+                              patch_chain_usage {.runs = 1, .encoded_bytes = run->encoded_bytes, .decoded_bytes = run->decoded_bytes()});
+    ctx.fold_tree = admission == patch_chain_admission::fold_required;
+    ctx.tree_run_ptr = std::make_shared<tree_patch_run const>(std::move(*run));
+    if (auto extended = extend_patch_tree_reader(ctx); !extended) {
+        return tl::unexpected {extended.error()};
+    }
+    return stage_patch_tree(ctx);
+}
+
+auto database_manager::append_published(game_store& canonical,
+                                        postings_segment_set const& postings,
+                                        std::span<game const> const games,
+                                        derived_index_report const& status) -> result<append_attempt>
+{
+    // Coverage proves the installed snapshot's canonical count is current.
+    // Counting the entire game table here would make each append O(corpus).
+    if (auto headroom = require_append_headroom(manifest_, status.mutation_seq); !headroom) {
+        return tl::unexpected {headroom.error()};
+    }
+    auto const stamp = commit_stamp {.mutation_seq = status.mutation_seq + 1U, .generation = manifest_.publication_generation + 1U};
+    auto sync = synchronous_guard {conn_};
+    auto& batch = canonical.writer();
+    if (auto begun = begin_append_transaction(conn_, sync, batch, stamp.generation); !begun) {
+        return tl::unexpected {begun.error()};
+    }
+    auto rollback = scope_exit {[&canonical]() noexcept -> void { canonical.rollback_transaction(); }};
+    auto inserted = insert_batch_games(batch, games);
+    if (!inserted) {
+        return tl::unexpected {inserted.error()};
+    }
+    if (inserted->accepted.empty()) {
+        return append_attempt {.ids = std::move(inserted->ids), .compaction_required = false};
+    }
+    // Do not compact for duplicate-only batches: they must be true no-ops. The
+    // guards roll the transaction back and restore synchronous before the caller
+    // compacts.
+    if (postings.segment_count() >= hard_segment_limit) {
+        return append_attempt {.ids = {}, .compaction_required = true};
+    }
+    if (injected(fault::point::after_canonical_update, append_artifact_kind, stamp.generation, conn_)) {
+        return io_failure_because("injected failure after canonical update");
+    }
+    if (auto admitted = require_free_space(estimate_appended_postings_bytes(games, *inserted), dir_, stamp.generation); !admitted) {
+        return tl::unexpected {admitted.error()};
+    }
+    auto reserved = reserve_staged_artifact(dir_, postings_artifact_prefix);
+    if (!reserved) {
+        return tl::unexpected {reserved.error()};
+    }
+    auto artifact = std::move(*reserved);
+    auto artifact_cleanup = attempt_cleanup {artifact};
+    note_created_path(artifact.staging_path);
+    note_created_path(artifact.final_path);
+    auto const checksum = build_appended_postings(dir_, artifact, games, *inserted, stamp.generation);
+    if (!checksum) {
+        return tl::unexpected {checksum.error()};
+    }
+
+    auto ctx = indexed_patch_context {};
+    ctx.base_seq = status.mutation_seq;
+    ctx.to_seq = stamp.mutation_seq;
+    ctx.generation = stamp.generation;
+    ctx.games_after = manifest_.canonical_game_count + inserted->accepted.size();
+    ctx.payload = manifest_.payload;
+    auto segment = describe_postings_segment(artifact, *checksum);
+    segment.source_mutation_seq = ctx.to_seq;
+    segment.document_count = inserted->accepted.size();
+    ctx.payload.segments.push_back(std::move(segment));
+    extend_quiet_intervals(ctx.payload.metadata.quiet,
+                           sequence_interval {.from_exclusive_seq = ctx.base_seq, .to_inclusive_seq = ctx.to_seq});
+    auto installed = std::vector<bool> {};
+    auto staged_cleanup = scope_exit {[&ctx, &installed]() noexcept -> void { remove_staged_files(ctx.staged_files, installed); }};
+    if (auto staged = stage_appended_tree(ctx, status, inserted->accepted_ids); !staged) {
+        return tl::unexpected {staged.error()};
+    }
+    auto next = build_manifest(stamp.generation, ctx.to_seq, ctx.games_after, std::move(ctx.payload));
+    if (!next) {
+        return tl::unexpected {next.error()};
+    }
+    if (auto placed =
+            install_new_artifacts(dir_, ctx.staged_files, installed, *next, manifest_.payload, append_artifact_kind, stamp.generation);
+        !placed)
+    {
+        return tl::unexpected {placed.error()};
+    }
+    auto candidate = open_appended_snapshot(postings, artifact.final_path, ctx.games_after);
+    if (!candidate) {
+        return tl::unexpected {candidate.error()};
+    }
+    if (auto materialized = materialize_readers(ctx.readers, *next, ctx.to_seq); !materialized) {
+        return tl::unexpected {materialized.error()};
+    }
+    if (status.tree_usable && !ctx.readers.tree) {
+        return io_failure_because("the appended tree did not verify");
+    }
+    if (auto prepared = prepare_append_commit(conn_, batch, stamp); !prepared) {
+        return tl::unexpected {prepared.error()};
+    }
+    auto outcome_unknown = false;
+    if (auto committed = commit_appended_snapshot(conn_, *next, stamp, outcome_unknown); !committed) {
+        if (outcome_unknown) {
+            artifact_cleanup.release();
+            staged_cleanup.release();
+            position_postings_.reset();
+            composite_tree_.reset();
+            canonical.note_data_changed();
+        }
+        return tl::unexpected {committed.error()};
+    }
+    batch.finish_external_commit();
+    rollback.release();
+    artifact_cleanup.release();
+    staged_cleanup.release();
+    sync.restore();
+    static_cast<void>(fault::inject(fault::point::after_sqlite_commit, append_artifact_kind, stamp.generation, conn_));
+    candidate->promote();
+    install_snapshot(std::move(*next), std::move(*candidate), std::move(ctx.readers.tree));
+    mirror_manifest();
+    collect_garbage();
+    return append_attempt {.ids = std::move(inserted->ids), .compaction_required = false};
+}
+
+auto database_manager::append_games_once(std::span<game const> const games) -> result<append_attempt>
+{
+    if (games.empty() || !store_ || sqlite3_get_autocommit(conn_) == 0 || !std::ranges::all_of(games, is_appendable)) {
+        return tl::unexpected {error_code::invalid_argument};
+    }
+    auto& canonical = *store_;
+    auto const status = coverage_locked();
+    if (!status) {
+        return tl::unexpected {status.error()};
+    }
+    if (!status->postings_usable) {
+        auto appended = append_canonical_only(canonical, games);
+        if (!appended) {
+            return tl::unexpected {appended.error()};
+        }
+        return append_attempt {.ids = std::move(*appended), .compaction_required = false};
+    }
+    if (!position_postings_) {
+        return io_failure_because("the installed snapshot has no postings reader");
+    }
+    return append_published(canonical, *position_postings_, games, *status);
+}
+
+auto database_manager::append_games(std::span<game const> const games) -> result<std::vector<std::optional<game_id>>>
+{
+    auto const lock = std::scoped_lock {generation_mutex_};
+    auto attempt = append_games_once(games);
+    while (attempt && attempt->compaction_required) {
+        if (auto compacted = compact_position_postings(); !compacted) {
+            return tl::unexpected {compacted.error()};
+        }
+        attempt = append_games_once(games);
+    }
+    if (!attempt) {
+        return tl::unexpected {attempt.error()};
+    }
+    return std::move(attempt->ids);
+}
+
 // The shared tail of an indexed edit (a patch or a removal). Everything below runs
 // under the generation lock and writes nothing canonical until the one FULL
 // transaction:
@@ -3408,7 +4216,7 @@ auto database_manager::finish_indexed_edit(indexed_patch_context& ctx,
         return extended;
     }
 
-    auto cleanup_staged = scope_exit {[this, &ctx]() noexcept -> void
+    auto cleanup_staged = scope_exit {[&ctx]() noexcept -> void
                                       {
                                           for (auto const& file : ctx.staged_files) {
                                               discard_derived_artifact(file);

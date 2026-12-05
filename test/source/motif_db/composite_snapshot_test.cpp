@@ -931,7 +931,7 @@ TEST_CASE("a malformed authoritative chain payload fails the open closed and pre
     // An unknown descriptor field.
     CHECK(attempt(std::string {"{\"unknown\":1,"} + json.substr(1), 2) == error_code::io_failure);
     // A future payload version is a distinct error and still preserves everything.
-    CHECK(attempt(json, 3) == error_code::schema_mismatch);
+    CHECK(attempt(json, 4) == error_code::schema_mismatch);
     // A v2 payload mislabelled as v1.
     CHECK(attempt(json, 1) == error_code::io_failure);
     CHECK(list_bundle(env->bundle) == before);
