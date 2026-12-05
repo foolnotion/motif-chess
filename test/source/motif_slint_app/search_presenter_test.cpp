@@ -248,10 +248,14 @@ TEST_CASE("search_presenter: a cache hit does not bypass the database coverage g
     REQUIRE(load(presenter, first_query).value_or(false));
     REQUIRE(presenter.state().total_matches == 1);
 
-    // A canonical change without a rebuild leaves the postings stale: the
-    // database refuses position queries, so the presenter must not paper over
-    // that with its cached page.
-    REQUIRE(database->insert_game(make_game({"d4"})).has_value());
+    // A canonical-only writer batch leaves the postings stale. The presenter
+    // must not bypass the coverage gate with its cached page.
+    {
+        auto const scope = database->lock_generation();
+        REQUIRE(database->writer().begin_transaction().has_value());
+        REQUIRE(database->writer().insert(make_game({"d4"})).has_value());
+        REQUIRE(database->writer().commit_transaction().has_value());
+    }
     auto const status = database->derived_index_status();
     REQUIRE(status.has_value());
     REQUIRE_FALSE(status->postings_usable);
