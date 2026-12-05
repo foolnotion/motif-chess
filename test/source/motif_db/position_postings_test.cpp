@@ -14,6 +14,7 @@
 #include "motif/db/position_postings.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chesslib/board/board.hpp>
 #include <chesslib/board/move_codec.hpp>
 #include <chesslib/util/san.hpp>
@@ -252,6 +253,33 @@ TEST_CASE("position_postings preserves exact repeated occurrences across externa
     CHECK(reopened.occurrences(motif::db::zobrist_hash {0x9999})->empty());
 }
 
+TEST_CASE("position_postings finalize fails when a spill run is truncated between append and finalize", "[motif-db][position_postings]")
+{
+    // A run is an 8-byte record count followed by 14-byte records; cut it on a record boundary (the silent case),
+    // mid-record, and down to the bare count.
+    constexpr auto header_bytes = std::uintmax_t {8};
+    constexpr auto record_bytes = std::uintmax_t {14};
+    auto const kept_bytes = GENERATE(std::uintmax_t {22}, std::uintmax_t {27}, std::uintmax_t {8});
+    temporary_file const file;
+    auto postings = motif::db::position_postings {file.path(), 2U};
+    auto const rows = std::vector<motif::db::position_row> {
+        row(0x1234, 1U, 0U),
+        row(0x1234, 2U, 0U),
+        row(0x5678, 3U, 1U),
+    };
+    REQUIRE(postings.append(rows).has_value());
+
+    // Threshold 2 spilled the first two rows during append; the third is still buffered.
+    auto const spill_path = std::filesystem::path {file.path().string() + ".spill0"};
+    REQUIRE(std::filesystem::file_size(spill_path) == header_bytes + (2U * record_bytes));
+    std::filesystem::resize_file(spill_path, kept_bytes);
+
+    auto const finalized = postings.finalize();
+    REQUIRE_FALSE(finalized.has_value());
+    CHECK(finalized.error() == motif::db::error_code::io_failure);
+    CHECK_FALSE(std::filesystem::exists(file.path()));
+}
+
 TEST_CASE("position_postings rejects queries before open", "[motif-db][position_postings]")
 {
     temporary_file const file;
@@ -485,7 +513,12 @@ TEST_CASE("database_manager::position_summary reports valid, stale, and absent p
     // Postings now stale: another game lands without a postings rebuild. The
     // answer is an error, never "hash absent" -- unavailable coverage must not
     // masquerade as no data.
-    REQUIRE(manager->insert_game(make_game({"Nf3"}, "White Three", "Black Three", std::nullopt, std::nullopt)).has_value());
+    {
+        auto const scope = manager->lock_generation();
+        REQUIRE(manager->writer().begin_transaction().has_value());
+        REQUIRE(manager->writer().insert(make_game({"Nf3"}, "White Three", "Black Three", std::nullopt, std::nullopt)).has_value());
+        REQUIRE(manager->writer().commit_transaction().has_value());
+    }
     auto const stale = manager->position_summary(target_hash);
     REQUIRE_FALSE(stale.has_value());
     CHECK(stale.error() == motif::db::error_code::io_failure);
@@ -1072,4 +1105,346 @@ TEST_CASE("position_postings open() rejects a nonexistent file", "[motif-db][pos
     auto const opened = postings.open();
     REQUIRE_FALSE(opened.has_value());
     CHECK(opened.error() == motif::db::error_code::io_failure);
+}
+
+namespace
+{
+
+namespace db = motif::db;
+
+constexpr auto merge_shared_hash = std::uint64_t {0xABCDEF};
+constexpr auto merge_unique_hash_base = std::uint64_t {0x1000000};
+
+struct merge_game_metadata
+{
+    std::int8_t result {};
+    std::optional<std::int16_t> white_elo;
+    std::optional<std::int16_t> black_elo;
+};
+
+auto merge_base_metadata(std::uint32_t const number) -> merge_game_metadata
+{
+    // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- a deterministic spread of results and ratings.
+    return {.result = static_cast<std::int8_t>(static_cast<std::int32_t>(number % 3U) - 1),
+            .white_elo = number % 5U == 0U ? std::optional<std::int16_t> {}
+                                           : std::optional<std::int16_t> {static_cast<std::int16_t>(1500U + (number % 100U))},
+            .black_elo = static_cast<std::int16_t>(1400U + (number % 77U))};
+    // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+}
+
+// Three occurrences per game: the shared hash twice (a repeated-position group) and one hash only this game reaches.
+auto merge_game_rows(std::uint32_t const number, merge_game_metadata const& metadata) -> std::vector<db::position_row>
+{
+    auto const ply = static_cast<std::uint16_t>(number % 7U);
+    auto make = [&](std::uint64_t const hash, std::uint16_t const row_ply) -> db::position_row
+    {
+        return {.zobrist_hash = db::zobrist_hash {hash},
+                .game_id = db::game_id {number},
+                .ply = row_ply,
+                .encoded_move = 0U,
+                .result = metadata.result,
+                .white_elo = metadata.white_elo,
+                .black_elo = metadata.black_elo};
+    };
+    return {make(merge_shared_hash, ply),
+            make(merge_shared_hash, static_cast<std::uint16_t>(ply + 3U)),
+            make(merge_unique_hash_base + number, static_cast<std::uint16_t>(ply + 1U))};
+}
+
+void build_from_rows(std::filesystem::path const& path, std::vector<db::position_row> const& rows)
+{
+    auto postings = db::position_postings {path};
+    REQUIRE(postings.append(rows).has_value());
+    REQUIRE(postings.finalize().has_value());
+}
+
+auto open_reader(std::filesystem::path const& path) -> db::position_postings
+{
+    auto reader = db::position_postings {path};
+    REQUIRE(reader.open().has_value());
+    return reader;
+}
+
+auto retired_image(std::uint32_t const number) -> db::position_metadata_after_image
+{
+    return {.id = db::game_id {number}, .content_revision = 1, .result = 0, .white_elo = {}, .black_elo = {}, .retired = true};
+}
+
+void require_no_staging_files(std::filesystem::path const& path)
+{
+    CHECK_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+    CHECK_FALSE(std::filesystem::exists(path.string() + ".dirspool"));
+}
+
+// Two sources over disjoint id ranges, some games retired and some edited by the overlay, merged and compared
+// BYTE FOR BYTE with an artifact built directly from the surviving games with their effective metadata.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this build-merge-compare sequence.
+void check_merge_equals_fresh_build(std::uint32_t const first_a,
+                                    std::uint32_t const count_a,  // NOLINT(bugprone-easily-swappable-parameters)
+                                    std::uint32_t const first_b,
+                                    std::uint32_t const count_b)
+{
+    // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- ids and periods are the generated data.
+    temporary_file const file_a;
+    temporary_file const file_b;
+    temporary_file const file_out;
+    temporary_file const file_reversed;
+    temporary_file const file_reference;
+
+    auto rows_a = std::vector<db::position_row> {};
+    auto rows_b = std::vector<db::position_row> {};
+    auto reference_rows = std::vector<db::position_row> {};
+    auto overlay_a = std::vector<db::position_metadata_after_image> {};
+    auto overlay_b = std::vector<db::position_metadata_after_image> {};
+    auto live_games = std::uint64_t {0};
+    for (auto id = first_a; id < first_a + count_a; ++id) {
+        auto const rows = merge_game_rows(id, merge_base_metadata(id));
+        rows_a.insert(rows_a.end(), rows.begin(), rows.end());
+        if (id % 10U == 0U) {
+            overlay_a.push_back(retired_image(id));
+        } else {
+            reference_rows.insert(reference_rows.end(), rows.begin(), rows.end());
+            ++live_games;
+        }
+    }
+    for (auto id = first_b; id < first_b + count_b; ++id) {
+        auto const rows = merge_game_rows(id, merge_base_metadata(id));
+        rows_b.insert(rows_b.end(), rows.begin(), rows.end());
+        if (id % 13U == 0U) {
+            overlay_b.push_back(retired_image(id));
+        } else if (id % 50U == 0U) {
+            // Edited after the build: a white win, a rating added to one side and removed from the other.
+            overlay_b.push_back(
+                {.id = db::game_id {id}, .content_revision = 1, .result = 1, .white_elo = 2000, .black_elo = {}, .retired = false});
+            auto const edited = merge_game_rows(id, {.result = 1, .white_elo = 2000, .black_elo = {}});
+            reference_rows.insert(reference_rows.end(), edited.begin(), edited.end());
+            ++live_games;
+        } else {
+            reference_rows.insert(reference_rows.end(), rows.begin(), rows.end());
+            ++live_games;
+        }
+    }
+    build_from_rows(file_a.path(), rows_a);
+    build_from_rows(file_b.path(), rows_b);
+    build_from_rows(file_reference.path(), reference_rows);
+    auto reader_a = open_reader(file_a.path());
+    auto reader_b = open_reader(file_b.path());
+    REQUIRE(reader_a.apply_metadata_overlay(overlay_a).has_value());
+    REQUIRE(reader_b.apply_metadata_overlay(overlay_b).has_value());
+
+    auto const sources = std::vector<db::position_postings const*> {&reader_a, &reader_b};
+    auto const plan = db::position_postings::prepare_merge(sources);
+    REQUIRE(plan.has_value());
+    CHECK(plan->source_count() == 2U);
+    CHECK(plan->live_game_count() == live_games);
+    db::position_postings_build_metrics metrics;
+    REQUIRE(db::position_postings::merge(*plan, file_out.path(), &metrics).has_value());
+    require_no_staging_files(file_out.path());
+    CHECK(metrics.game_count == live_games);
+    CHECK(metrics.occurrence_count == live_games * 3U);
+    CHECK(metrics.input_occurrence_count == (static_cast<std::uint64_t>(count_a) + count_b) * 3U);
+
+    auto const reference_bytes = read_whole_file(file_reference.path());
+    CHECK(read_whole_file(file_out.path()) == reference_bytes);
+
+    // Source order does not matter.
+    auto const reversed_sources = std::vector<db::position_postings const*> {&reader_b, &reader_a};
+    auto const reversed_plan = db::position_postings::prepare_merge(reversed_sources);
+    REQUIRE(reversed_plan.has_value());
+    REQUIRE(db::position_postings::merge(*reversed_plan, file_reversed.path()).has_value());
+    CHECK(read_whole_file(file_reversed.path()) == reference_bytes);
+
+    auto merged = open_reader(file_out.path());
+    CHECK(merged.indexed_game_count() == live_games);
+    CHECK(merged.retired_game_count() == 0U);
+    // A hash only a retired game reached is gone; the shared hash keeps exactly the live occurrences.
+    auto const retired_hash = db::zobrist_hash {merge_unique_hash_base + (first_a - first_a % 10U + 10U)};
+    auto const gone = merged.summary(retired_hash);
+    REQUIRE(gone.has_value());
+    CHECK_FALSE(gone->has_value());
+    auto const shared = merged.occurrences(db::zobrist_hash {merge_shared_hash});
+    REQUIRE(shared.has_value());
+    CHECK(shared->size() == live_games * 2U);
+    // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
+}
+
+}  // namespace
+
+TEST_CASE("position_postings merge equals a fresh build of the surviving games", "[motif-db][position_postings][merge]")
+{
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- id ranges are the generated data.
+    check_merge_equals_fresh_build(1U, 300U, 1000U, 300U);
+}
+
+TEST_CASE("position_postings merge streams a posting block larger than its read buffer", "[motif-db][position_postings][merge]")
+{
+    // 80000 games reach the shared hash: its block is ~240 KB, far beyond the merge's 128 KiB read buffer.
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers) -- id ranges are the generated data.
+    check_merge_equals_fresh_build(1U, 40000U, 40001U, 40000U);
+}
+
+TEST_CASE("position_postings merge rejects an ambiguous or unusable source set", "[motif-db][position_postings][merge]")
+{
+    temporary_file const file_a;
+    temporary_file const file_b;
+    temporary_file const file_out;
+    build_from_rows(file_a.path(), {row(0x1, 1U, 0U), row(0x1, 2U, 0U)});
+    build_from_rows(file_b.path(), {row(0x1, 2U, 0U), row(0x1, 3U, 0U)});
+    auto reader_a = open_reader(file_a.path());
+    auto reader_b = open_reader(file_b.path());
+
+    CHECK(db::position_postings::prepare_merge({}).error() == db::error_code::invalid_argument);
+    auto const with_null = std::vector<db::position_postings const*> {&reader_a, nullptr};
+    CHECK(db::position_postings::prepare_merge(with_null).error() == db::error_code::invalid_argument);
+    auto const unopened = db::position_postings {file_out.path()};
+    auto const with_unopened = std::vector<db::position_postings const*> {&reader_a, &unopened};
+    CHECK(db::position_postings::prepare_merge(with_unopened).error() == db::error_code::invalid_argument);
+
+    // Game 2 is live in both sources.
+    auto const both = std::vector<db::position_postings const*> {&reader_a, &reader_b};
+    CHECK(db::position_postings::prepare_merge(both).error() == db::error_code::duplicate);
+    // Retired in one source and live in the other is just as ambiguous...
+    REQUIRE(reader_a.apply_metadata_overlay(std::vector {retired_image(2U)}).has_value());
+    CHECK(db::position_postings::prepare_merge(both).error() == db::error_code::duplicate);
+    // ...until it is retired in both.
+    REQUIRE(reader_b.apply_metadata_overlay(std::vector {retired_image(2U)}).has_value());
+    auto const plan = db::position_postings::prepare_merge(both);
+    REQUIRE(plan.has_value());
+    CHECK(plan->live_game_count() == 2U);
+
+    // The output may not be a source.
+    CHECK(db::position_postings::merge(*plan, file_a.path()).error() == db::error_code::invalid_argument);
+    CHECK(read_whole_file(file_a.path()).size() > header_size);
+    REQUIRE(open_reader(file_a.path()).indexed_game_count() == 2U);
+}
+
+TEST_CASE("position_postings merge of only retired games yields a valid empty artifact", "[motif-db][position_postings][merge]")
+{
+    temporary_file const file_a;
+    temporary_file const file_out;
+    build_from_rows(file_a.path(), {row(0x1, 1U, 0U), row(0x2, 2U, 3U)});
+    auto reader = open_reader(file_a.path());
+    REQUIRE(reader.apply_metadata_overlay(std::vector {retired_image(1U), retired_image(2U)}).has_value());
+    auto const sources = std::vector<db::position_postings const*> {&reader};
+    auto const plan = db::position_postings::prepare_merge(sources);
+    REQUIRE(plan.has_value());
+    REQUIRE(db::position_postings::merge(*plan, file_out.path()).has_value());
+    auto merged = open_reader(file_out.path());
+    CHECK(merged.indexed_game_count() == 0U);
+    auto count = std::size_t {0};
+    auto const scanned = merged.for_each_summary(
+        [&count](db::zobrist_hash, db::position_postings_summary const&) -> db::result<void>
+        {
+            ++count;
+            return {};
+        });
+    REQUIRE(scanned.has_value());
+    CHECK(count == 0U);
+}
+
+// build_small_valid_artifact: hash 0x1111 holds games 1 and 2 (bytes 01 01 00 | 01 01 00) and hash 0x2222 game 1 (01 01 01),
+// back to back from the end of the header.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this corruption matrix.
+TEST_CASE("position_postings merge validates every source block, including those of retired games", "[motif-db][position_postings][merge]")
+{
+    temporary_file const file_a;
+    temporary_file const file_out;
+    build_small_valid_artifact(file_a.path());
+    auto const pristine = read_whole_file(file_a.path());
+    auto reader = open_reader(file_a.path());
+    auto const sources = std::vector<db::position_postings const*> {&reader};
+
+    auto const corrupt_and_merge = [&](std::size_t const offset, char const value) -> db::result<void>
+    {
+        auto bytes = pristine;
+        bytes.at(header_size + offset) = value;
+        write_whole_file(file_a.path(), bytes);
+        auto const plan = db::position_postings::prepare_merge(sources);
+        REQUIRE(plan.has_value());
+        return db::position_postings::merge(*plan, file_out.path());
+    };
+
+    SECTION("a zero game-id delta after the first group")
+    {
+        auto const merged = corrupt_and_merge(3U, 0);
+        REQUIRE_FALSE(merged.has_value());
+        CHECK(merged.error() == db::error_code::schema_mismatch);
+    }
+    SECTION("a game the source holds no document for")
+    {
+        auto const merged = corrupt_and_merge(3U, 2);  // ids 1 and 3
+        REQUIRE_FALSE(merged.has_value());
+        CHECK(merged.error() == db::error_code::schema_mismatch);
+    }
+    SECTION("a ply envelope the directory contradicts")
+    {
+        auto const merged = corrupt_and_merge(5U, 7);  // game 2's ply 0 becomes 7: the block's max ply no longer matches
+        REQUIRE_FALSE(merged.has_value());
+        CHECK(merged.error() == db::error_code::schema_mismatch);
+    }
+    SECTION("a block whose games are all retired")
+    {
+        REQUIRE(reader.apply_metadata_overlay(std::vector {retired_image(1U), retired_image(2U)}).has_value());
+        auto const merged = corrupt_and_merge(7U, 0);  // hash 0x2222: a group of zero plies
+        REQUIRE_FALSE(merged.has_value());
+        CHECK(merged.error() == db::error_code::schema_mismatch);
+    }
+    CHECK_FALSE(std::filesystem::exists(file_out.path()));
+    require_no_staging_files(file_out.path());
+}
+
+TEST_CASE("position_postings document bounds and openness include retired documents", "[motif-db][position_postings]")
+{
+    temporary_file const file;
+    build_small_valid_artifact(file.path());
+    auto reader = db::position_postings {file.path()};
+    CHECK_FALSE(reader.is_open());
+    CHECK_FALSE(reader.document_id_bounds().has_value());
+    REQUIRE(reader.open().has_value());
+    CHECK(reader.is_open());
+    REQUIRE(reader.apply_metadata_overlay(std::vector {retired_image(2U)}).has_value());
+    auto const bounds = reader.document_id_bounds();
+    REQUIRE(bounds.has_value());
+    // NOLINTBEGIN(bugprone-unchecked-optional-access) -- has_value() was just required.
+    CHECK(bounds->first == db::game_id {1U});
+    CHECK(bounds->last == db::game_id {2U});
+    // NOLINTEND(bugprone-unchecked-optional-access)
+    CHECK(reader.has_document(db::game_id {2U}));
+    CHECK_FALSE(reader.has_document(db::game_id {3U}));
+    CHECK(reader.indexed_game_count() == 1U);
+
+    temporary_file const empty_file;
+    auto empty_builder = db::position_postings {empty_file.path()};
+    REQUIRE(empty_builder.finalize().has_value());
+    auto empty = open_reader(empty_file.path());
+    CHECK(empty.is_open());
+    CHECK_FALSE(empty.document_id_bounds().has_value());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this linear scenario.
+TEST_CASE("position_postings replay_rows derives the rows build() records for a game", "[motif-db][position_postings]")
+{
+    auto const game = make_game({"e4", "e5"}, "White", "Black", 2500);
+    auto const rows = db::position_postings::replay_rows(db::game_id {7U}, game);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 3U);
+    auto const expected_moves = encode_moves({"e4", "e5"});
+    auto const start_hash = db::zobrist_hash {chesslib::board {}.hash()};
+    CHECK((*rows)[0].zobrist_hash == start_hash);
+    CHECK((*rows)[1].zobrist_hash == hash_after_sans({"e4"}));
+    CHECK((*rows)[2].zobrist_hash == hash_after_sans({"e4", "e5"}));
+    for (std::size_t ply = 0; ply < rows->size(); ++ply) {
+        auto const& item = (*rows)[ply];
+        CHECK(item.game_id == db::game_id {7U});
+        CHECK(item.ply == ply);
+        CHECK(item.encoded_move == (ply == 0U ? 0U : expected_moves[ply - 1U]));
+        CHECK(item.result == 1);
+        CHECK(item.white_elo == std::optional<std::int16_t> {2500});
+        CHECK_FALSE(item.black_elo.has_value());
+    }
+
+    auto const out_of_range = make_game({"e4"}, "White", "Black", 40000);
+    auto const rejected = db::position_postings::replay_rows(db::game_id {8U}, out_of_range);
+    REQUIRE_FALSE(rejected.has_value());
+    CHECK(rejected.error() == db::error_code::io_failure);
 }

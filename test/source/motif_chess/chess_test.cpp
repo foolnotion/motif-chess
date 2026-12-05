@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -75,4 +76,42 @@ TEST_CASE("motif::chess legal_moves returns promotion metadata", "[motif-chess]"
     }
 
     CHECK(found_promotion);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros inflate this exhaustive word sweep.
+TEST_CASE("motif::chess apply_legal_encoded_move accepts exactly the legal moves and leaves the board alone otherwise", "[motif-chess]")
+{
+    auto const start = motif::chess::board {};
+    auto const start_fen = motif::chess::write_fen(start);
+
+    auto legal = std::vector<std::uint16_t> {};
+    for (auto const& move : motif::chess::legal_moves(start)) {
+        legal.push_back(move.encoded_move);
+    }
+    REQUIRE(legal.size() == 20U);
+
+    constexpr auto max_word = std::uint32_t {0xFFFFU};
+    for (auto word = std::uint32_t {0}; word <= max_word; ++word) {
+        auto board = start;
+        auto const applied = motif::chess::apply_legal_encoded_move(board, static_cast<std::uint16_t>(word));
+        auto const is_legal = std::ranges::find(legal, static_cast<std::uint16_t>(word)) != legal.end();
+        REQUIRE(applied.has_value() == is_legal);
+        if (is_legal) {
+            CHECK(motif::chess::write_fen(board) != start_fen);
+        } else {
+            REQUIRE(applied.error() == motif::chess::error_code::invalid_move);
+            REQUIRE(motif::chess::write_fen(board) == start_fen);
+        }
+    }
+}
+
+TEST_CASE("motif::chess apply_legal_encoded_move matches apply_encoded_move on a legal move", "[motif-chess]")
+{
+    auto checked = motif::chess::board {};
+    auto trusted = motif::chess::board {};
+    auto const first_move = motif::chess::apply_san(trusted, "e4");
+    REQUIRE(first_move.has_value());
+    REQUIRE(motif::chess::apply_legal_encoded_move(checked, *first_move).has_value());
+    CHECK(checked.hash() == trusted.hash());
+    CHECK(motif::chess::write_fen(checked) == motif::chess::write_fen(trusted));
 }

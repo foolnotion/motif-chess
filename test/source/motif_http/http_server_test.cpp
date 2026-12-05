@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -433,9 +434,17 @@ auto make_http_player(std::string name) -> motif::db::player
     };
 }
 
-auto insert_http_game(motif::db::database_manager& dbmgr, http_game_seed seed) -> std::uint32_t
+// Every legal first move from the starting position, so a seed picks a legal one-ply game.
+auto legal_first_move_for_seed(std::uint16_t const seed) -> std::vector<std::uint16_t>
 {
-    auto game = motif::db::game {
+    constexpr auto first_moves = std::array<char const*, 20> {"a3", "a4", "b3", "b4", "c3", "c4", "d3",  "d4",  "e3",  "e4",
+                                                              "f3", "f4", "g3", "g4", "h3", "h4", "Na3", "Nc3", "Nf3", "Nh3"};
+    return encode_moves_for_game({first_moves.at(seed % first_moves.size())});
+}
+
+auto make_http_game(http_game_seed seed) -> motif::db::game
+{
+    return motif::db::game {
         .white =
             motif::db::player {
                 .name = std::move(seed.white),
@@ -459,13 +468,27 @@ auto insert_http_game(motif::db::database_manager& dbmgr, http_game_seed seed) -
         .date = std::move(seed.date),
         .result = std::move(seed.result),
         .eco = std::move(seed.eco),
-        .moves = seed.moves.value_or(std::vector<std::uint16_t> {seed.move_seed}),
+        .moves = seed.moves.value_or(legal_first_move_for_seed(seed.move_seed)),
         .extra_tags = {},
         .provenance = {},
     };
-    auto inserted = dbmgr.insert_game(game);
+}
+
+auto insert_http_game(motif::db::database_manager& dbmgr, http_game_seed seed) -> std::uint32_t
+{
+    auto inserted = dbmgr.insert_game(make_http_game(std::move(seed)));
     REQUIRE(inserted.has_value());
     return inserted->value;
+}
+
+// A canonical-only write: one committed writer batch that advances the mutation sequence but publishes nothing, leaving the
+// indexes stale. insert_game() publishes incrementally and cannot produce that state.
+void insert_http_game_canonical_only(motif::db::database_manager& dbmgr, motif::db::game const& game)
+{
+    auto const scope = dbmgr.lock_generation();
+    REQUIRE(dbmgr.writer().begin_transaction().has_value());
+    REQUIRE(dbmgr.writer().insert(game).has_value());
+    REQUIRE(dbmgr.writer().commit_transaction().has_value());
 }
 
 auto parse_game_list_response(std::string const& body) -> motif_http_test::game_list_response
@@ -1237,7 +1260,7 @@ TEST_CASE("server: position search limit zero still fails when the position inde
         .extra_tags = {},
         .provenance = {},
     };
-    REQUIRE(db_res->insert_game(extra).has_value());
+    insert_http_game_canonical_only(*db_res, extra);
 
     constexpr std::uint16_t test_port {18169};
     motif::http::server srv {*db_res};
@@ -2089,9 +2112,8 @@ TEST_CASE("server: GET /api/games/{id}/positions empty game returns empty arrays
     auto const tdir = tmp_dir {"game_positions_empty"};
     auto db_res = motif::db::database_manager::create(tdir.path, "game-positions-empty-db");
     REQUIRE(db_res.has_value());
-    // insert_http_game uses a raw move_seed rather than valid encoded moves,
-    // so replay will produce "?" — but we just want to verify the shape here.
-    // Use a game with zero moves by inserting directly with an empty move list.
+    // Insert with an empty move list so the response has no positions to replay;
+    // this test only verifies the shape.
     auto game = motif::db::game {
         .white = make_http_player("A"),
         .black = make_http_player("B"),
@@ -4044,9 +4066,11 @@ TEST_CASE("server: a correction that duplicates another game is 409 duplicate", 
 TEST_CASE("server: a result correction on a stale index is refused with 503 and changes nothing", "[motif-http][pr6b]")
 {
     correction_fixture setup {"http_correct_stale"};
-    // An insert the index does not cover makes the baseline stale.
-    insert_http_game(
-        setup.db, {.white = "Late", .black = "Arrival", .result = "1-0", .event = "E", .date = "2024.02.02", .eco = "A00", .move_seed = 1});
+    // A canonical-only write the index does not cover makes the baseline stale.
+    insert_http_game_canonical_only(
+        setup.db,
+        make_http_game(
+            {.white = "Late", .black = "Arrival", .result = "1-0", .event = "E", .date = "2024.02.02", .eco = "A00", .move_seed = 1}));
     REQUIRE_FALSE(setup.db.derived_index_status()->postings_usable);
     constexpr std::uint16_t test_port {18174};
     motif::http::server srv {setup.db};
@@ -4123,8 +4147,8 @@ TEST_CASE("server: a manual game accepts a wide patch through the documented wir
     REQUIRE(post_res->status == 201);
     motif_http_test::create_game_response created;
     REQUIRE(!glz::read_json(created, post_res->body));
-    // A POST /api/games insert leaves the indexes stale (PR 5); a result correction needs them current.
-    REQUIRE(db_res->rebuild_position_postings().has_value());
+    // A POST /api/games insert publishes incrementally, so the indexes a result correction needs are already current.
+    REQUIRE(db_res->derived_index_status()->postings_usable);
 
     auto const patched = cli.Patch(fmt::format("/api/games/{}", created.id),
                                    R"({"white":"Renamed White","result":"1/2-1/2","black_elo":2222,"notes":"wide"})",

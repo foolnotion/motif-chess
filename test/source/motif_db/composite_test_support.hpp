@@ -246,16 +246,36 @@ inline auto build_bundle(std::filesystem::path const& dir, std::vector<model_gam
 {
     auto created = motif::db::database_manager::create(dir, "pr6a");
     REQUIRE(created.has_value());
+    auto games = std::vector<motif::db::game> {};
+    games.reserve(corpus.size());
     for (std::size_t index = 0; index < corpus.size(); ++index) {
-        auto inserted = created->insert_game(to_db_game(corpus[index], index));
-        REQUIRE(inserted.has_value());
-        REQUIRE(inserted->value == index + 1U);
+        games.push_back(to_db_game(corpus[index], index));
+    }
+    auto appended = created->append_games(games);
+    REQUIRE(appended.has_value());
+    REQUIRE(appended->size() == corpus.size());
+    for (std::size_t index = 0; index < corpus.size(); ++index) {
+        REQUIRE((*appended)[index].has_value());
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- has_value() was just required.
+        REQUIRE((*appended)[index]->value == index + 1U);
     }
     REQUIRE(created->rebuild_position_postings().has_value());
     if (with_tree) {
         REQUIRE(created->rebuild_opening_tree_index().has_value());
     }
     return std::move(*created);
+}
+
+// A canonical-only write: one committed writer batch that advances the mutation sequence but publishes nothing, leaving the
+// snapshot stale. insert_game() publishes incrementally and cannot produce that state.
+inline auto insert_canonical_only(motif::db::database_manager& manager, motif::db::game const& game) -> motif::db::game_id
+{
+    auto const scope = manager.lock_generation();
+    REQUIRE(manager.writer().begin_transaction().has_value());
+    auto inserted = manager.writer().insert(game);
+    REQUIRE(inserted.has_value());
+    REQUIRE(manager.writer().commit_transaction().has_value());
+    return *inserted;  // NOLINT(bugprone-unchecked-optional-access) -- REQUIREd above.
 }
 
 // Loads the composite tree a manifest describes from its files, the same way

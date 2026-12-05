@@ -111,6 +111,16 @@ auto make_game(game_spec const& spec) -> motif::db::game
     };
 }
 
+// A canonical-only write: one committed writer batch that advances the mutation sequence but publishes nothing, leaving the
+// snapshot stale. insert_game() publishes incrementally and cannot produce that state.
+void insert_canonical_only(motif::db::database_manager& manager, motif::db::game const& game)
+{
+    auto const scope = manager.lock_generation();
+    REQUIRE(manager.writer().begin_transaction().has_value());
+    REQUIRE(manager.writer().insert(game).has_value());
+    REQUIRE(manager.writer().commit_transaction().has_value());
+}
+
 // Sorts fixture and result rows by cont_encoded_move so query order is not
 // part of the contract under test.
 void sort_by_move(std::vector<motif::db::opening_stat_agg_row>& rows)
@@ -519,7 +529,7 @@ TEST_CASE("database_manager::rebuild_opening_tree_index rejects postings that no
     REQUIRE(manager->insert_game(make_game({.sans = {"e4"}, .result = "1-0", .white_elo = 2200, .black_elo = 2100})).has_value());
     REQUIRE(manager->rebuild_position_postings().has_value());
 
-    REQUIRE(manager->insert_game(make_game({.sans = {"d4"}, .result = "0-1", .white_elo = 2000, .black_elo = 1900})).has_value());
+    insert_canonical_only(*manager, make_game({.sans = {"d4"}, .result = "0-1", .white_elo = 2000, .black_elo = 1900}));
     auto const rebuilt = manager->rebuild_opening_tree_index();
     REQUIRE_FALSE(rebuilt.has_value());
     CHECK(rebuilt.error() == motif::db::error_code::invalid_argument);
@@ -539,7 +549,7 @@ TEST_CASE("database_manager::rebuild_opening_tree_index rejects equal-count stal
     // original snapshot indexed, but the game set is different and the insert leaves the postings behind the canonical sequence.
     REQUIRE(manager->remove_game(*first).has_value());
     CHECK(manager->derived_index_status()->postings_usable);
-    REQUIRE(manager->insert_game(make_game({.sans = {"d4"}, .result = "0-1", .white_elo = 2000, .black_elo = 1900})).has_value());
+    insert_canonical_only(*manager, make_game({.sans = {"d4"}, .result = "0-1", .white_elo = 2000, .black_elo = 1900}));
     CHECK_FALSE(manager->derived_index_status()->postings_usable);
     auto const count = manager->store().count_games();
     REQUIRE(count.has_value());
@@ -565,7 +575,7 @@ TEST_CASE("database_manager keeps a stale tree descriptor referenced but unusabl
     CHECK(manager->derived_index_status()->tree_usable);
 
     // An index-relevant mutation: both descriptors stay, neither is usable.
-    REQUIRE(manager->insert_game(make_game({.sans = {"d4"}, .result = "0-1", .white_elo = 2000, .black_elo = 1900})).has_value());
+    insert_canonical_only(*manager, make_game({.sans = {"d4"}, .result = "0-1", .white_elo = 2000, .black_elo = 1900}));
     auto const stale = manager->derived_index_status();
     REQUIRE(stale.has_value());
     CHECK_FALSE(stale->postings_usable);

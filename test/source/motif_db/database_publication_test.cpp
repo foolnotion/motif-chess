@@ -149,6 +149,19 @@ void make_bundle(fs::path const& dir, bool const with_tree = false)
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
+// A canonical-only write: one committed writer batch that advances the mutation sequence but publishes nothing, so the snapshot is
+// left stale. insert_game() now publishes incrementally and cannot produce that state.
+auto insert_canonical_only(motif::db::database_manager& mgr, motif::db::game const& src_game) -> motif::db::game_id
+{
+    auto const scope = mgr.lock_generation();
+    REQUIRE(mgr.writer().begin_transaction().has_value());
+    auto inserted = mgr.writer().insert(src_game);
+    REQUIRE(inserted.has_value());
+    REQUIRE(mgr.writer().commit_transaction().has_value());
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- REQUIREd above.
+    return *inserted;
+}
+
 auto raw_exec(fs::path const& dir, char const* sql) -> int
 {
     sqlite3* conn = nullptr;
@@ -300,15 +313,14 @@ TEST_CASE("publication: delete plus reinsert keeps the game count but every posi
     REQUIRE(mgr->remove_game(*first).has_value());
     CHECK(failing_position_queries(*mgr, *first) == 0);
     CHECK(mgr->derived_index_status()->covered_mutation_seq == std::optional<std::uint64_t> {2});
-    auto const second = mgr->insert_game(make_game("White", "Black", "0-1", first_move::d4));
-    REQUIRE(second.has_value());
+    auto const second = insert_canonical_only(*mgr, make_game("White", "Black", "0-1", first_move::d4));
     auto const count = mgr->store().count_games();
     REQUIRE(count.has_value());
     // The canonical game count is back to what the original snapshot indexed, which is exactly what the former count-equality gate
     // accepted; only the covered sequence tells the snapshots apart.
     CHECK(*count == 1);
 
-    CHECK(failing_position_queries(*mgr, *second) == position_query_families);
+    CHECK(failing_position_queries(*mgr, second) == position_query_families);
     auto const status = mgr->derived_index_status();
     REQUIRE(status.has_value());
     CHECK_FALSE(status->postings_usable);
@@ -317,14 +329,14 @@ TEST_CASE("publication: delete plus reinsert keeps the game count but every posi
 
     // Ordinary canonical reads stay available while the index is stale.
     CHECK(mgr->find_games(motif::db::search_filter {}).has_value());
-    CHECK(mgr->store().get(*second).has_value());
+    CHECK(mgr->store().get(second).has_value());
 
     REQUIRE(mgr->rebuild_position_postings().has_value());
-    CHECK(failing_position_queries(*mgr, *second) == 0);
+    CHECK(failing_position_queries(*mgr, second) == 0);
     auto const ids = mgr->position_game_ids(start_hash());
     REQUIRE(ids.has_value());
     REQUIRE(ids->size() == 1U);
-    CHECK(ids->front() == *second);
+    CHECK(ids->front() == second);
     CHECK(mgr->derived_index_status()->covered_mutation_seq == std::optional<std::uint64_t> {3});
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
@@ -421,7 +433,7 @@ TEST_CASE("publication: generation advances on every publication, the mutation s
     CHECK(mgr->manifest().publication_generation == 1U);
     CHECK(mgr->derived_index_status()->mutation_seq == 0U);
 
-    REQUIRE(mgr->insert_game(make_game("White", "Black")).has_value());
+    insert_canonical_only(*mgr, make_game("White", "Black"));
     CHECK(mgr->manifest().publication_generation == 1U);
     CHECK(mgr->derived_index_status()->mutation_seq == 1U);
 
@@ -439,6 +451,14 @@ TEST_CASE("publication: generation advances on every publication, the mutation s
     CHECK(mgr->manifest().publication_generation == 4U);
     CHECK(mgr->manifest().tree() != nullptr);
     CHECK(mgr->derived_index_status()->tree_usable);
+
+    // An insert is canonical change and publication in one: the sequence and the generation both advance once, and both indexes stay
+    // usable.
+    REQUIRE(mgr->insert_game(make_game("Other", "Player", "0-1", first_move::d4)).has_value());
+    CHECK(mgr->manifest().publication_generation == 5U);
+    CHECK(mgr->derived_index_status()->mutation_seq == 2U);
+    CHECK(mgr->derived_index_status()->postings_usable);
+    CHECK(mgr->derived_index_status()->tree_usable);
     // NOLINTEND(bugprone-unchecked-optional-access)
 }
 
@@ -452,7 +472,7 @@ TEST_CASE("publication: boundaries fire in order, files and directory sync befor
     auto mgr = motif::db::database_manager::open(tdir.path);
     REQUIRE(mgr.has_value());
     // NOLINTBEGIN(bugprone-unchecked-optional-access)
-    REQUIRE(mgr->insert_game(make_game("Other", "Player", "0-1", first_move::d4)).has_value());
+    insert_canonical_only(*mgr, make_game("Other", "Player", "0-1", first_move::d4));
 
     {
         fault_scope const scope;
@@ -548,7 +568,7 @@ TEST_CASE("publication: a failure before the COMMIT leaves the previous snapshot
 
     SECTION("after a committed mutation the mutation persists and the old snapshot stays stale")
     {
-        REQUIRE(mgr->insert_game(make_game("Other", "Player", "0-1", first_move::d4)).has_value());
+        insert_canonical_only(*mgr, make_game("Other", "Player", "0-1", first_move::d4));
         {
             fault_scope const scope {failing_point};
             REQUIRE_FALSE(mgr->rebuild_position_postings().has_value());
@@ -595,7 +615,7 @@ TEST_CASE("publication: a failure after the COMMIT is still a successful publica
     REQUIRE(mgr.has_value());
     // NOLINTBEGIN(bugprone-unchecked-optional-access)
     auto const old_generation = mgr->manifest().publication_generation;
-    REQUIRE(mgr->insert_game(make_game("Other", "Player", "0-1", first_move::d4)).has_value());
+    insert_canonical_only(*mgr, make_game("Other", "Player", "0-1", first_move::d4));
     {
         fault_scope const scope {failing_point};
         // The COMMIT happened; no later failure can turn it into an error.
@@ -630,7 +650,7 @@ TEST_CASE("publication: a failing cache write is retried on a clean close", "[mo
     auto mgr = motif::db::database_manager::open(tdir.path);
     REQUIRE(mgr.has_value());
     // NOLINTBEGIN(bugprone-unchecked-optional-access)
-    REQUIRE(mgr->insert_game(make_game("Other", "Player", "0-1", first_move::d4)).has_value());
+    insert_canonical_only(*mgr, make_game("Other", "Player", "0-1", first_move::d4));
     {
         fault_scope const scope {point::before_manifest_rename};
         REQUIRE(mgr->rebuild_position_postings().has_value());
@@ -734,7 +754,7 @@ TEST_CASE("publication: a crash after the COMMIT reopens on the new snapshot wit
         // NOLINTBEGIN(bugprone-unchecked-optional-access)
         generation = mgr->manifest().publication_generation;
         // A committed canonical mutation: the next open must publish.
-        REQUIRE(mgr->insert_game(make_game("Other", "Player", "0-1", first_move::d4)).has_value());
+        insert_canonical_only(*mgr, make_game("Other", "Player", "0-1", first_move::d4));
         mgr->close();
         // NOLINTEND(bugprone-unchecked-optional-access)
     }
@@ -950,7 +970,7 @@ TEST_CASE("publication: a corrupt or unsupported snapshot row fails closed and p
         scenario {"payload not json",
                   "UPDATE published_snapshot SET payload_json = 'nope', payload_checksum = '0000000000000000'",
                   motif::db::error_code::io_failure},
-        scenario {"future payload version", "UPDATE published_snapshot SET payload_version = 3", motif::db::error_code::schema_mismatch},
+        scenario {"future payload version", "UPDATE published_snapshot SET payload_version = 4", motif::db::error_code::schema_mismatch},
         scenario {"snapshot row missing", "DELETE FROM published_snapshot", motif::db::error_code::io_failure},
         scenario {"sequence singleton missing", "DELETE FROM mutation_state", motif::db::error_code::io_failure},
         scenario {

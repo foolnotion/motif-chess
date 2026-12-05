@@ -14,6 +14,7 @@ add_library(motif_db STATIC
     fault_injection.cpp
     database_manager.cpp
     position_postings.cpp
+    postings_segment_set.cpp
     position_prefix_postings.cpp
     opening_tree_index.cpp
     resource_governor.cpp

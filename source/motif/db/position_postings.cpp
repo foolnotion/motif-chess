@@ -953,10 +953,10 @@ auto first_edge_ply(std::span<std::uint16_t const> const root_plies,
     return std::nullopt;
 }
 
-// Removes a fixed set of owned scratch paths on destruction, always --
-// success or failure -- so a merge that fails partway through never leaks
-// .spill*/.dirspool/.tmp files. Never touches the final artifact path
-// itself, which is only ever reached via an explicit rename on success.
+// Removes the owned spill runs on destruction, always -- success or failure --
+// so a merge that fails partway through never leaks .spill* files. Never
+// touches the final artifact path itself, which is only ever reached via an
+// explicit rename on success.
 class temp_artifact_guard
 {
   public:
@@ -978,18 +978,770 @@ class temp_artifact_guard
             ignored.clear();
         }
         spill_paths_->clear();
-        for (auto const& path : extra_paths_) {
-            std::filesystem::remove(path, ignored);
-            ignored.clear();
-        }
     }
-
-    void track(std::filesystem::path path) { extra_paths_.push_back(std::move(path)); }
 
   private:
     std::vector<std::filesystem::path>* spill_paths_;
-    std::vector<std::filesystem::path> extra_paths_;
 };
+
+// Streams one postings artifact into a staging file: grouped posting blocks go straight to disk, their directory
+// entries are compressed into blocks in a spool, and finish() assembles metadata, directory and sparse directory,
+// patches the header, validates the staged file by opening it and renames it over the final path. The spill-run
+// build and the segment merge both write through it, so equal occurrences always give equal bytes. The staging
+// and spool files are removed on destruction whatever happened; the final path is only ever reached by the rename.
+class artifact_writer
+{
+  public:
+    artifact_writer(std::filesystem::path final_path, position_postings_build_metrics& metrics)
+        : final_path_ {std::move(final_path)}
+        , temp_path_ {final_path_.string() + ".tmp"}
+        , dirspool_path_ {final_path_.string() + ".dirspool"}
+        , metrics_ {metrics}
+        , writer_ {output_}
+        , dirspool_writer_ {dirspool_}
+    {
+        pending_.reserve(max_directory_block_entries);
+    }
+
+    artifact_writer(artifact_writer const&) = delete;
+    auto operator=(artifact_writer const&) -> artifact_writer& = delete;
+    artifact_writer(artifact_writer&&) = delete;
+    auto operator=(artifact_writer&&) -> artifact_writer& = delete;
+
+    ~artifact_writer()
+    {
+        output_.close();
+        dirspool_.close();
+        std::error_code ignored;
+        std::filesystem::remove(temp_path_, ignored);
+        ignored.clear();
+        std::filesystem::remove(dirspool_path_, ignored);
+    }
+
+    // Creates the staging files and the placeholder header.
+    [[nodiscard]] auto open() -> bool
+    {
+        output_.open(temp_path_, std::ios::binary | std::ios::trunc);
+        if (!output_) {
+            return false;
+        }
+        for (std::size_t index = 0; index < fixed_header_size; ++index) {
+            if (!writer_.put_byte('\0')) {
+                return false;
+            }
+        }
+        dirspool_.open(dirspool_path_, std::ios::binary | std::ios::trunc);
+        return static_cast<bool>(dirspool_);
+    }
+
+    // Appends one game's group to the posting block of `hash`. Hashes must arrive in strictly ascending order and,
+    // within one hash, game ids in strictly ascending order; `plies` is non-empty and strictly ascending. A hash
+    // is complete as soon as a different one arrives or close_postings() runs.
+    [[nodiscard]] auto add_group(zobrist_hash const hash, game_id const game, std::span<std::uint16_t const> const plies) -> bool
+    {
+        if (!have_active_hash_ || hash != active_hash_) {
+            if (!end_hash()) {
+                return false;
+            }
+            have_active_hash_ = true;
+            active_hash_ = hash;
+            active_hash_offset_ = writer_.offset();
+            active_occurrence_count_ = 0U;
+            active_distinct_game_count_ = 0U;
+            active_min_ply_ = std::numeric_limits<std::uint16_t>::max();
+            active_max_ply_ = 0U;
+            have_flushed_game_ = false;
+        }
+        auto const delta = have_flushed_game_ ? game.value - previous_game_.value : game.value;
+        if (!writer_.write_uleb128(delta) || !writer_.write_uleb128(plies.size()) || !writer_.write_uleb128(plies.front())) {
+            return false;
+        }
+        for (std::size_t index = 1; index < plies.size(); ++index) {
+            if (!writer_.write_uleb128(plies[index] - plies[index - 1U])) {
+                return false;
+            }
+        }
+        have_flushed_game_ = true;
+        previous_game_ = game;
+        ++active_distinct_game_count_;
+        active_occurrence_count_ += plies.size();
+        total_occurrences_ += plies.size();
+        active_min_ply_ = std::min(active_min_ply_, plies.front());
+        active_max_ply_ = std::max(active_max_ply_, plies.back());
+        return true;
+    }
+
+    // Completes the posting section: the last hash and the last partial directory block.
+    [[nodiscard]] auto close_postings() -> bool
+    {
+        if (!end_hash() || !flush_directory_block()) {
+            return false;
+        }
+        metadata_offset_ = writer_.offset();
+        return true;
+    }
+
+    // Starts the metadata section (after close_postings()); rows follow in ascending id order.
+    void begin_metadata() noexcept { metadata_write_started_ = std::chrono::steady_clock::now(); }
+
+    [[nodiscard]] auto write_metadata_row(game_id const game,
+                                          std::int8_t const result,
+                                          std::optional<std::int16_t> const white_elo,
+                                          std::optional<std::int16_t> const black_elo) -> bool
+    {
+        auto flags = std::uint8_t {0};
+        if (white_elo) {
+            flags |= metadata_flag_white_elo;
+        }
+        if (black_elo) {
+            flags |= metadata_flag_black_elo;
+        }
+        return writer_.write_fixed(game.value) && writer_.write_fixed(encode_result(result)) && writer_.write_fixed(flags)
+            && writer_.write_fixed(static_cast<std::uint16_t>(white_elo.value_or(0)))
+            && writer_.write_fixed(static_cast<std::uint16_t>(black_elo.value_or(0)));
+    }
+
+    // Writes directory and sparse directory, patches the header, checks the staged artifact by opening it and
+    // renames it into place. `metadata_count` rows must have been written; `indexed_game_count` is the header's
+    // document count. Fills the directory/section metrics of the build metrics it was given.
+    [[nodiscard]] auto finish(std::uint64_t const indexed_game_count, std::uint64_t const metadata_count) -> result<void>
+    {
+        metrics_.metadata_write_elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - metadata_write_started_);
+
+        directory_write_started_ = std::chrono::steady_clock::now();
+        auto const directory_offset = writer_.offset();
+        if (!writer_.flush() || !dirspool_writer_.flush()) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        dirspool_.close();
+        if (!dirspool_) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        auto const directory_byte_length = dirspool_writer_.offset();
+        if (directory_byte_length > 0U) {
+            // std::ostream::operator<<(streambuf*) sets failbit if it transfers
+            // zero characters, so an empty spool (no distinct hashes) must skip
+            // this copy entirely rather than being treated as a write failure.
+            std::ifstream const dirspool_input {dirspool_path_, std::ios::binary};
+            if (!dirspool_input) {
+                return tl::unexpected {error_code::io_failure};
+            }
+            output_ << dirspool_input.rdbuf();
+            if (!output_) {
+                return tl::unexpected {error_code::io_failure};
+            }
+        }
+        writer_.skip_offset(directory_byte_length);
+        auto const sparse_offset = writer_.offset();
+        for (auto const& entry : sparse_entries_) {
+            auto const absolute_block_offset = directory_offset + entry.spool_offset;
+            if (!writer_.write_fixed(entry.first_hash.value) || !writer_.write_fixed(absolute_block_offset)
+                || !writer_.write_fixed(entry.byte_length) || !writer_.write_fixed(entry.entry_count))
+            {
+                return tl::unexpected {error_code::io_failure};
+            }
+        }
+        metrics_.directory_write_elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - directory_write_started_);
+
+        auto const final_write_started = std::chrono::steady_clock::now();
+        if (!writer_.flush()) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        output_.close();
+        if (!output_) {
+            return tl::unexpected {error_code::io_failure};
+        }
+
+        {
+            std::fstream header_patch {temp_path_, std::ios::binary | std::ios::in | std::ios::out};
+            if (!header_patch) {
+                return tl::unexpected {error_code::io_failure};
+            }
+            header_patch.seekp(0, std::ios::beg);
+            header_patch.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+            if (!header_patch || !write_little_endian(header_patch, format_version)
+                || !write_little_endian(header_patch, static_cast<std::uint32_t>(fixed_header_size))
+                || !write_little_endian(header_patch, indexed_game_count) || !write_little_endian(header_patch, total_occurrences_)
+                || !write_little_endian(header_patch, distinct_hash_count_) || !write_little_endian(header_patch, metadata_offset_)
+                || !write_little_endian(header_patch, metadata_count) || !write_little_endian(header_patch, directory_offset)
+                || !write_little_endian(header_patch, directory_byte_length) || !write_little_endian(header_patch, sparse_offset)
+                || !write_little_endian(header_patch, static_cast<std::uint64_t>(sparse_entries_.size())))
+            {
+                return tl::unexpected {error_code::io_failure};
+            }
+            header_patch.close();
+            if (!header_patch) {
+                return tl::unexpected {error_code::io_failure};
+            }
+        }
+
+        {
+            auto staged = position_postings {temp_path_};
+            if (auto const validation = staged.open(); !validation) {
+                return tl::unexpected {validation.error()};
+            }
+        }
+
+        std::error_code rename_error;
+        std::filesystem::rename(temp_path_, final_path_, rename_error);
+        if (rename_error) {
+            return tl::unexpected {error_code::io_failure};
+        }
+
+        std::error_code size_error;
+        auto const final_size = std::filesystem::file_size(final_path_, size_error);
+        if (size_error) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        metrics_.final_write_elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - final_write_started);
+        metrics_.occurrence_count = total_occurrences_;
+        metrics_.distinct_hash_count = distinct_hash_count_;
+        metrics_.posting_bytes = metadata_offset_ - fixed_header_size;
+        metrics_.metadata_bytes = directory_offset - metadata_offset_;
+        metrics_.directory_bytes = directory_byte_length;
+        metrics_.sparse_directory_bytes = sparse_entries_.size() * sparse_record_size;
+        metrics_.final_artifact_bytes = final_size;
+        return {};
+    }
+
+    // The moment the directory phase began (valid after finish()).
+    [[nodiscard]] auto directory_write_started() const noexcept -> std::chrono::steady_clock::time_point
+    {
+        return directory_write_started_;
+    }
+
+  private:
+    struct directory_entry
+    {
+        zobrist_hash hash {};
+        std::uint64_t offset {};
+        std::uint64_t byte_length {};
+        std::uint64_t occurrence_count {};
+        std::uint32_t distinct_game_count {};
+        std::uint16_t min_ply {};
+        std::uint16_t max_ply {};
+    };
+
+    struct sparse_entry
+    {
+        zobrist_hash first_hash {};
+        std::uint64_t spool_offset {};
+        std::uint32_t byte_length {};
+        std::uint16_t entry_count {};
+    };
+
+    [[nodiscard]] auto end_hash() -> bool
+    {
+        if (!have_active_hash_) {
+            return true;
+        }
+        pending_.push_back(directory_entry {.hash = active_hash_,
+                                            .offset = active_hash_offset_,
+                                            .byte_length = writer_.offset() - active_hash_offset_,
+                                            .occurrence_count = active_occurrence_count_,
+                                            .distinct_game_count = active_distinct_game_count_,
+                                            .min_ply = active_min_ply_,
+                                            .max_ply = active_max_ply_});
+        ++distinct_hash_count_;
+        have_active_hash_ = false;
+        have_flushed_game_ = false;
+        if (pending_.size() == max_directory_block_entries) {
+            return flush_directory_block();
+        }
+        return true;
+    }
+
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- emits one self-contained block in persisted field order.
+    [[nodiscard]] auto flush_directory_block() -> bool
+    {
+        if (pending_.empty()) {
+            return true;
+        }
+        auto const block_start = dirspool_writer_.offset();
+        auto const& first = pending_.front();
+        if (!dirspool_writer_.write_fixed(first.hash.value) || !dirspool_writer_.write_fixed(first.offset)
+            || !dirspool_writer_.write_fixed(static_cast<std::uint16_t>(pending_.size())))
+        {
+            return false;
+        }
+        auto const hash_delta_count = pending_.size() - 1U;
+        auto const hash_exception_bitmap_size = (hash_delta_count + bitmap_bits_per_byte - 1U) / bitmap_bits_per_byte;
+        auto const occurrence_exception_bitmap_size = (pending_.size() + bitmap_bits_per_byte - 1U) / bitmap_bits_per_byte;
+        metrics_.directory_block_header_bytes += directory_block_header_size;
+        metrics_.directory_bitmap_bytes += hash_exception_bitmap_size + occurrence_exception_bitmap_size;
+        auto hash_exception_bitmap = std::vector<std::uint8_t>(hash_exception_bitmap_size, 0U);
+        auto occurrence_exception_bitmap = std::vector<std::uint8_t>(occurrence_exception_bitmap_size, 0U);
+        auto hash_deltas = std::vector<std::uint64_t> {};
+        hash_deltas.reserve(hash_delta_count);
+        for (std::size_t index = 1; index < pending_.size(); ++index) {
+            auto const hash_delta = pending_[index].hash.value - pending_[index - 1U].hash.value;
+            hash_deltas.push_back(hash_delta);
+            if ((hash_delta >> hash_delta_low_bits) != 0U) {
+                hash_exception_bitmap[(index - 1U) / bitmap_bits_per_byte] |=
+                    static_cast<std::uint8_t>(1U << ((index - 1U) % bitmap_bits_per_byte));
+            }
+        }
+        for (std::size_t index = 0; index < pending_.size(); ++index) {
+            if (pending_[index].occurrence_count != pending_[index].distinct_game_count) {
+                occurrence_exception_bitmap[index / bitmap_bits_per_byte] |=
+                    static_cast<std::uint8_t>(1U << (index % bitmap_bits_per_byte));
+            }
+        }
+        for (auto const byte : hash_exception_bitmap) {
+            if (!dirspool_writer_.put_byte(static_cast<char>(byte))) {
+                return false;
+            }
+        }
+        for (auto const byte : occurrence_exception_bitmap) {
+            if (!dirspool_writer_.put_byte(static_cast<char>(byte))) {
+                return false;
+            }
+        }
+        for (auto const hash_delta : hash_deltas) {
+            auto low = hash_delta;
+            for (std::size_t byte_index = 0; byte_index < hash_delta_low_bytes; ++byte_index) {
+                if (!dirspool_writer_.put_byte(static_cast<char>(low & byte_mask))) {
+                    return false;
+                }
+                low >>= byte_bits;
+            }
+        }
+        for (std::size_t index = 0; index < hash_deltas.size(); ++index) {
+            if ((hash_exception_bitmap[index / bitmap_bits_per_byte] & static_cast<std::uint8_t>(1U << (index % bitmap_bits_per_byte)))
+                    != 0U
+                && !dirspool_writer_.write_uleb128(hash_deltas[index] >> hash_delta_low_bits))
+            {
+                return false;
+            }
+        }
+        for (std::size_t index = 0; index < pending_.size(); ++index) {
+            auto const& entry = pending_[index];
+            if (index > 0U) {
+                auto const& previous = pending_[index - 1U];
+                auto const hash_delta = entry.hash.value - previous.hash.value;
+                metrics_.directory_hash_encoding_bytes += hash_delta_low_bytes;
+                if ((hash_delta >> hash_delta_low_bits) != 0U) {
+                    metrics_.directory_hash_encoding_bytes += uleb128_length(hash_delta >> hash_delta_low_bits);
+                }
+                metrics_.directory_hash_delta_over_32_bits += hash_delta > std::numeric_limits<std::uint32_t>::max() ? 1U : 0U;
+                metrics_.directory_hash_delta_over_40_bits += hash_delta >= hash_delta_40_bit_limit ? 1U : 0U;
+                metrics_.directory_hash_delta_over_48_bits += hash_delta >= hash_delta_48_bit_limit ? 1U : 0U;
+            }
+            metrics_.directory_posting_length_bytes += uleb128_length(entry.byte_length);
+            if (entry.occurrence_count != entry.distinct_game_count) {
+                metrics_.directory_occurrence_count_bytes += uleb128_length(entry.occurrence_count);
+            }
+            metrics_.directory_distinct_game_count_bytes += uleb128_length(entry.distinct_game_count);
+            metrics_.directory_equal_occurrence_game_count += entry.occurrence_count == entry.distinct_game_count ? 1U : 0U;
+            metrics_.directory_min_ply_bytes += uleb128_length(entry.min_ply);
+            metrics_.directory_max_ply_bytes += uleb128_length(entry.max_ply);
+            if (!dirspool_writer_.write_uleb128(entry.byte_length) || !dirspool_writer_.write_uleb128(entry.distinct_game_count)
+                || (entry.occurrence_count != entry.distinct_game_count && !dirspool_writer_.write_uleb128(entry.occurrence_count))
+                || !dirspool_writer_.write_uleb128(entry.min_ply) || !dirspool_writer_.write_uleb128(entry.max_ply))
+            {
+                return false;
+            }
+        }
+        sparse_entries_.push_back(sparse_entry {.first_hash = first.hash,
+                                                .spool_offset = block_start,
+                                                .byte_length = static_cast<std::uint32_t>(dirspool_writer_.offset() - block_start),
+                                                .entry_count = static_cast<std::uint16_t>(pending_.size())});
+        pending_.clear();
+        return true;
+    }
+
+    std::filesystem::path final_path_;
+    std::filesystem::path temp_path_;
+    std::filesystem::path dirspool_path_;
+    position_postings_build_metrics& metrics_;
+    std::ofstream output_;
+    std::ofstream dirspool_;
+    buffered_file_writer writer_;
+    buffered_file_writer dirspool_writer_;
+    std::vector<directory_entry> pending_;
+    std::vector<sparse_entry> sparse_entries_;
+
+    // The posting block being streamed: reset whenever a new distinct hash starts.
+    bool have_active_hash_ {false};
+    zobrist_hash active_hash_ {};
+    std::uint64_t active_hash_offset_ {0};
+    std::uint64_t active_occurrence_count_ {0};
+    std::uint32_t active_distinct_game_count_ {0};
+    std::uint16_t active_min_ply_ {0};
+    std::uint16_t active_max_ply_ {0};
+    bool have_flushed_game_ {false};
+    game_id previous_game_ {};
+
+    std::uint64_t distinct_hash_count_ {0};
+    std::uint64_t total_occurrences_ {0};
+    std::uint64_t metadata_offset_ {0};
+    std::chrono::steady_clock::time_point metadata_write_started_;
+    std::chrono::steady_clock::time_point directory_write_started_;
+};
+
+// What one source artifact of a merge needs: its file, its directory and header totals, and the ids of its live
+// and retired documents (both ascending), as the merge plan captured them.
+struct merge_source_layout
+{
+    std::filesystem::path const* path {};
+    std::span<position_postings::sparse_entry const> sparse_directory;
+    std::uint64_t posting_end {};
+    std::uint64_t occurrence_count {};
+    std::uint64_t distinct_hash_count {};
+    std::span<game_id const> live_ids;
+    std::span<game_id const> retired_ids;
+};
+
+// Streams the posting blocks of one source artifact in ascending hash order, a group at a time, without
+// materializing a block: the directory is read one compressed block at a time and the posting section is read
+// front to back through a fixed buffer. Every byte of every block is decoded and checked against its directory
+// entry (framing, ordering, occurrence count, ply envelope), whether or not any live game remains in it, and
+// every game a block names must be a document of the source. Retired games' groups are decoded and dropped.
+// Memory: the buffer, one directory block and one game's plies.
+class merge_source
+{
+  public:
+    static constexpr auto buffer_bytes = std::size_t {1U << 17U};
+    // Plies ascend strictly within a group and fit 16 bits, so a group holds at most 65536 of them.
+    static constexpr auto max_group_plies = std::uint64_t {std::uint64_t {std::numeric_limits<std::uint16_t>::max()} + 1U};
+
+    explicit merge_source(merge_source_layout const layout)
+        : layout_ {layout}
+        , buffer_(buffer_bytes)
+    {
+    }
+
+    [[nodiscard]] auto open() -> result<void>
+    {
+        directory_input_.open(*layout_.path, std::ios::binary);
+        posting_input_.open(*layout_.path, std::ios::binary);
+        if (!directory_input_ || !posting_input_) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        posting_input_.seekg(static_cast<std::streamoff>(fixed_header_size));
+        if (!posting_input_) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        abs_pos_ = fixed_header_size;
+        expected_posting_offset_ = fixed_header_size;
+        return load_directory_block();
+    }
+
+    // True while a directory entry (a hash with a posting block) is current.
+    [[nodiscard]] auto has_hash() const noexcept -> bool { return !exhausted_; }
+
+    [[nodiscard]] auto hash() const noexcept -> zobrist_hash { return entries_[entry_index_].hash; }
+
+    // Starts streaming the current entry's block.
+    [[nodiscard]] auto begin_block() -> result<void>
+    {
+        auto const& entry = entries_[entry_index_];
+        if (entry.posting_offset != abs_pos_ || !checked_add(entry.posting_offset, entry.posting_byte_length, block_end_)) {
+            return tl::unexpected {error_code::schema_mismatch};
+        }
+        remaining_groups_ = entry.distinct_game_count;
+        previous_id_ = 0U;
+        started_ = false;
+        occurrences_ = 0U;
+        min_ply_ = std::numeric_limits<std::uint16_t>::max();
+        max_ply_ = 0U;
+        block_done_ = false;
+        live_rest_ = layout_.live_ids;
+        retired_rest_ = layout_.retired_ids;
+        return {};
+    }
+
+    // Decodes up to the next group of a LIVE game: true when one is available (id() and plies() describe it),
+    // false when the block ended -- and then the whole block has been validated.
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- validates each dependent field of one binary block in decode order.
+    [[nodiscard]] auto next_live_group() -> result<bool>
+    {
+        auto const& entry = entries_[entry_index_];
+        for (;;) {
+            if (block_done_) {
+                return false;
+            }
+            if (remaining_groups_ == 0U) {
+                block_done_ = true;
+                if (abs_pos_ != block_end_ || occurrences_ != entry.occurrence_count || min_ply_ != entry.min_ply
+                    || max_ply_ != entry.max_ply)
+                {
+                    return tl::unexpected {error_code::schema_mismatch};
+                }
+                input_occurrences_ += occurrences_;
+                return false;
+            }
+            --remaining_groups_;
+            auto delta = std::uint64_t {};
+            if (auto const read = read_value(delta); !read) {
+                return tl::unexpected {read.error()};
+            }
+            if ((started_ && delta == 0U) || previous_id_ > std::numeric_limits<std::uint64_t>::max() - delta) {
+                return tl::unexpected {error_code::schema_mismatch};
+            }
+            started_ = true;
+            previous_id_ += delta;
+            if (previous_id_ == 0U || previous_id_ > std::numeric_limits<std::uint32_t>::max()) {
+                return tl::unexpected {error_code::schema_mismatch};
+            }
+            auto ply_count = std::uint64_t {};
+            auto ply = std::uint64_t {};
+            if (auto const read = read_value(ply_count); !read) {
+                return tl::unexpected {read.error()};
+            }
+            if (ply_count == 0U || ply_count > max_group_plies) {
+                return tl::unexpected {error_code::schema_mismatch};
+            }
+            if (auto const read = read_value(ply); !read) {
+                return tl::unexpected {read.error()};
+            }
+            if (ply > std::numeric_limits<std::uint16_t>::max()) {
+                return tl::unexpected {error_code::schema_mismatch};
+            }
+            plies_.clear();
+            plies_.push_back(static_cast<std::uint16_t>(ply));
+            for (std::uint64_t index = 1; index < ply_count; ++index) {
+                auto ply_delta = std::uint64_t {};
+                if (auto const read = read_value(ply_delta); !read) {
+                    return tl::unexpected {read.error()};
+                }
+                if (ply_delta == 0U || ply + ply_delta > std::numeric_limits<std::uint16_t>::max()) {
+                    return tl::unexpected {error_code::schema_mismatch};
+                }
+                ply += ply_delta;
+                plies_.push_back(static_cast<std::uint16_t>(ply));
+            }
+            if (!checked_add(occurrences_, ply_count, occurrences_)) {
+                return tl::unexpected {error_code::schema_mismatch};
+            }
+            min_ply_ = std::min(min_ply_, plies_.front());
+            max_ply_ = std::max(max_ply_, plies_.back());
+            auto const current = game_id {static_cast<std::uint32_t>(previous_id_)};
+            auto const standing = probe(current);
+            if (standing == document_standing::unknown) {
+                return tl::unexpected {error_code::schema_mismatch};
+            }
+            if (standing == document_standing::live) {
+                return true;
+            }
+        }
+    }
+
+    [[nodiscard]] auto id() const noexcept -> game_id { return game_id {static_cast<std::uint32_t>(previous_id_)}; }
+
+    [[nodiscard]] auto plies() const noexcept -> std::span<std::uint16_t const> { return plies_; }
+
+    // Moves to the next directory entry once the current block has been read to its end.
+    [[nodiscard]] auto finish_hash() -> result<void>
+    {
+        if (!block_done_) {
+            return tl::unexpected {error_code::schema_mismatch};
+        }
+        ++entry_index_;
+        if (entry_index_ == entries_.size()) {
+            return load_directory_block();
+        }
+        return {};
+    }
+
+    // Occurrences decoded so far, live or retired (complete blocks only).
+    [[nodiscard]] auto input_occurrences() const noexcept -> std::uint64_t { return input_occurrences_; }
+
+  private:
+    [[nodiscard]] auto probe(game_id const game) -> document_standing
+    {
+        // Both id lists ascend and so do the games a block names, so each list only ever advances.
+        auto const advance_to = [game](std::span<game_id const>& rest) -> bool
+        {
+            rest = rest.subspan(static_cast<std::size_t>(std::ranges::lower_bound(rest, game) - rest.begin()));
+            return !rest.empty() && rest.front() == game;
+        };
+        if (advance_to(live_rest_)) {
+            return document_standing::live;
+        }
+        if (advance_to(retired_rest_)) {
+            return document_standing::retired;
+        }
+        return document_standing::unknown;
+    }
+
+    // Loads the next compressed directory block and applies the cross-block invariants open() checks; at the end
+    // of the directory it checks the artifact's totals and marks the source exhausted.
+    [[nodiscard]] auto load_directory_block() -> result<void>
+    {
+        entries_.clear();
+        entry_index_ = 0U;
+        if (sparse_index_ == layout_.sparse_directory.size()) {
+            if (expected_posting_offset_ != layout_.posting_end || total_occurrences_ != layout_.occurrence_count
+                || hashes_seen_ != layout_.distinct_hash_count)
+            {
+                return tl::unexpected {error_code::schema_mismatch};
+            }
+            exhausted_ = true;
+            return {};
+        }
+        auto const& sparse = layout_.sparse_directory[sparse_index_++];
+        directory_bytes_.resize(sparse.block_byte_length);
+        directory_input_.clear();
+        directory_input_.seekg(static_cast<std::streamoff>(sparse.block_offset));
+        if (!directory_input_ || !directory_input_.read(directory_bytes_.data(), static_cast<std::streamsize>(directory_bytes_.size()))) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        auto decoded = decode_directory_block(directory_bytes_);
+        if (!decoded) {
+            return tl::unexpected {decoded.error()};
+        }
+        if (decoded->size() != sparse.entry_count || decoded->front().hash != sparse.first_hash) {
+            return tl::unexpected {error_code::schema_mismatch};
+        }
+        for (auto const& entry : *decoded) {
+            if ((have_previous_hash_ && previous_hash_ >= entry.hash) || entry.posting_offset != expected_posting_offset_
+                || !representable_stream_offset(entry.posting_offset)
+                || !checked_add(expected_posting_offset_, entry.posting_byte_length, expected_posting_offset_)
+                || !checked_add(total_occurrences_, entry.occurrence_count, total_occurrences_))
+            {
+                return tl::unexpected {error_code::schema_mismatch};
+            }
+            previous_hash_ = entry.hash;
+            have_previous_hash_ = true;
+        }
+        hashes_seen_ += decoded->size();
+        entries_ = std::move(*decoded);
+        return {};
+    }
+
+    // Makes the next min(10, bytes left in the block) bytes of the block available in the buffer.
+    [[nodiscard]] auto ensure_bytes() -> result<void>
+    {
+        auto const need = static_cast<std::size_t>(std::min<std::uint64_t>(uleb128_max_bytes, block_end_ - abs_pos_));
+        if (buffer_end_ - buffer_begin_ >= need) {
+            return {};
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic) -- both offsets are within buffer_.
+        std::copy(buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_begin_),
+                  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic) -- both offsets are within buffer_.
+                  buffer_.begin() + static_cast<std::ptrdiff_t>(buffer_end_),
+                  buffer_.begin());
+        buffer_end_ -= buffer_begin_;
+        buffer_begin_ = 0U;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic) -- buffer_end_ <= buffer_.size().
+        posting_input_.read(buffer_.data() + buffer_end_, static_cast<std::streamsize>(buffer_.size() - buffer_end_));
+        buffer_end_ += static_cast<std::size_t>(posting_input_.gcount());
+        if (posting_input_.bad()) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        // A short read at the end of the file sets eof/fail; what matters is whether enough bytes arrived.
+        posting_input_.clear();
+        if (buffer_end_ - buffer_begin_ < need) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto read_value(std::uint64_t& value) -> result<void>
+    {
+        if (auto const ready = ensure_bytes(); !ready) {
+            return ready;
+        }
+        auto const available = static_cast<std::uint64_t>(buffer_end_ - buffer_begin_);
+        auto const usable = static_cast<std::size_t>(std::min(available, block_end_ - abs_pos_));
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic) -- buffer_begin_ + usable <= buffer_end_.
+        auto const window = std::span<char const> {buffer_.data() + buffer_begin_, usable};
+        auto offset = std::size_t {0};
+        if (!read_uleb128(window, offset, value)) {
+            return tl::unexpected {error_code::schema_mismatch};
+        }
+        buffer_begin_ += offset;
+        abs_pos_ += offset;
+        return {};
+    }
+
+    merge_source_layout layout_;
+    std::ifstream directory_input_;
+    std::ifstream posting_input_;
+    std::vector<char> directory_bytes_;
+    std::vector<directory_block_entry> entries_;
+    std::size_t entry_index_ {0};
+    std::size_t sparse_index_ {0};
+    bool exhausted_ {false};
+    bool have_previous_hash_ {false};
+    zobrist_hash previous_hash_ {};
+    std::uint64_t expected_posting_offset_ {0};
+    std::uint64_t total_occurrences_ {0};
+    std::uint64_t hashes_seen_ {0};
+    std::uint64_t input_occurrences_ {0};
+
+    // Posting stream: buffer_[buffer_begin_, buffer_end_) holds the file bytes from abs_pos_ on.
+    std::vector<char> buffer_;
+    std::size_t buffer_begin_ {0};
+    std::size_t buffer_end_ {0};
+    std::uint64_t abs_pos_ {0};
+    std::uint64_t block_end_ {0};
+
+    // Current block.
+    std::uint32_t remaining_groups_ {0};
+    std::uint64_t previous_id_ {0};
+    std::uint64_t occurrences_ {0};
+    std::uint16_t min_ply_ {0};
+    std::uint16_t max_ply_ {0};
+    bool started_ {false};
+    bool block_done_ {true};
+    std::span<game_id const> live_rest_;
+    std::span<game_id const> retired_rest_;
+    std::vector<std::uint16_t> plies_;
+};
+
+// The rows of one game, exactly as every postings build records them: ply 0 is the start position, ply i the
+// position after the i-th move, each row carrying the game's result and ratings. `validate_moves` selects the
+// legality-checked move application for games that did not come from the database (invalid_argument on the
+// first illegal move); stored games were validated on the way in and take the unchecked fast path.
+template<bool ValidateMoves>
+auto replay_rows_impl(game_id const document,
+                      std::string const& result_text,
+                      std::optional<std::int32_t> const& white_rating,
+                      std::optional<std::int32_t> const& black_rating,
+                      std::span<std::uint16_t const> const moves) -> result<std::vector<position_row>>
+{
+    auto const white_elo = narrow_elo(white_rating);
+    auto const black_elo = narrow_elo(black_rating);
+    if (!white_elo || !black_elo) {
+        return tl::unexpected {error_code::io_failure};
+    }
+    auto board = motif::chess::board {};
+    auto rows = std::vector<position_row> {};
+    rows.reserve(moves.size() + 1U);
+    rows.push_back(position_row {.zobrist_hash = zobrist_hash {board.hash()},
+                                 .game_id = document,
+                                 .ply = 0U,
+                                 .encoded_move = 0U,
+                                 .result = result_code(result_text),
+                                 .white_elo = *white_elo,
+                                 .black_elo = *black_elo});
+    for (std::size_t index = 0; index < moves.size(); ++index) {
+        if (index >= std::numeric_limits<std::uint16_t>::max()) {
+            return tl::unexpected {error_code::io_failure};
+        }
+        auto const encoded_move = moves[index];
+        if constexpr (ValidateMoves) {
+            if (!motif::chess::apply_legal_encoded_move(board, encoded_move)) {
+                return tl::unexpected {error_code::invalid_argument};
+            }
+        } else {
+            motif::chess::apply_encoded_move(board, encoded_move);
+        }
+        rows.push_back(position_row {.zobrist_hash = zobrist_hash {board.hash()},
+                                     .game_id = document,
+                                     .ply = static_cast<std::uint16_t>(index + 1U),
+                                     .encoded_move = encoded_move,
+                                     .result = result_code(result_text),
+                                     .white_elo = *white_elo,
+                                     .black_elo = *black_elo});
+    }
+    return rows;
+}
 
 }  // namespace
 
@@ -1072,36 +1824,11 @@ auto position_postings::build(game_store const& store,
         [&postings, &replayed_game_count](replay_game_record const& game) -> result<void>
         {
             ++replayed_game_count;
-            auto const white_elo = narrow_elo(game.white_elo);
-            auto const black_elo = narrow_elo(game.black_elo);
-            if (!white_elo || !black_elo) {
-                return tl::unexpected {error_code::io_failure};
+            auto const rows = replay_rows(game);
+            if (!rows) {
+                return tl::unexpected {rows.error()};
             }
-            auto board = motif::chess::board {};
-            auto rows = std::vector<position_row> {};
-            rows.reserve(game.moves.size() + 1U);
-            rows.push_back(position_row {.zobrist_hash = zobrist_hash {board.hash()},
-                                         .game_id = game.id,
-                                         .ply = 0U,
-                                         .encoded_move = 0U,
-                                         .result = result_code(game.result),
-                                         .white_elo = *white_elo,
-                                         .black_elo = *black_elo});
-            for (std::size_t index = 0; index < game.moves.size(); ++index) {
-                if (index >= std::numeric_limits<std::uint16_t>::max()) {
-                    return tl::unexpected {error_code::io_failure};
-                }
-                auto const encoded_move = game.moves[index];
-                motif::chess::apply_encoded_move(board, encoded_move);
-                rows.push_back(position_row {.zobrist_hash = zobrist_hash {board.hash()},
-                                             .game_id = game.id,
-                                             .ply = static_cast<std::uint16_t>(index + 1U),
-                                             .encoded_move = encoded_move,
-                                             .result = result_code(game.result),
-                                             .white_elo = *white_elo,
-                                             .black_elo = *black_elo});
-            }
-            return postings.append(rows);
+            return postings.append(*rows);
         });
     if (!replay_result) {
         return tl::unexpected {replay_result.error()};
@@ -1256,16 +1983,10 @@ auto position_postings::merge_runs() -> result<void>
 {
     auto const merge_started = std::chrono::steady_clock::now();
 
-    auto const dirspool_path = std::filesystem::path {path_.string() + ".dirspool"};
-    auto const temp_output_path = std::filesystem::path {path_.string() + ".tmp"};
-    // Declared before every local that opens one of the owned files, so its
-    // destructor -- which always removes owned spill/.dirspool/.tmp paths,
-    // success or failure -- runs only after those handles are closed. Never
-    // removes path_ itself: the final artifact only replaces path_ via the
-    // rename below, after every write has succeeded.
+    // Declared before the writer, so the spill runs outlive every handle that reads them. The guard removes the
+    // owned spill runs on every exit; the writer removes its own staging files and never touches path_ itself:
+    // the final artifact only replaces path_ via the rename in finish(), after every write has succeeded.
     auto cleanup_guard = temp_artifact_guard {spill_paths_};
-    cleanup_guard.track(dirspool_path);
-    cleanup_guard.track(temp_output_path);
 
     struct cursor
     {
@@ -1278,7 +1999,9 @@ auto position_postings::merge_runs() -> result<void>
     };
 
     auto const& game_metadata_table = game_metadata_;
-    auto advance = [&game_metadata_table](cursor& item) -> bool
+    // A run holds exactly the record count its header promised, so a read that falls short of it (EOF included)
+    // or a record naming an unknown game is a damaged run, never a clean end: false only when the run is drained.
+    auto advance = [&game_metadata_table](cursor& item) -> result<bool>
     {
         if (item.remaining == 0U) {
             return false;
@@ -1289,7 +2012,7 @@ auto position_postings::merge_runs() -> result<void>
             item.input.read(item.buffer.data(), bytes_to_read);
             if (!item.input) {
                 item.remaining = 0U;
-                return false;
+                return tl::unexpected {error_code::io_failure};
             }
             item.buffer_offset = 0U;
             item.buffer_size = static_cast<std::size_t>(bytes_to_read);
@@ -1302,9 +2025,8 @@ auto position_postings::merge_runs() -> result<void>
         read_little_endian(encoded, offset, item.current.ply);
         auto const metadata = game_metadata_table.find(item.current.game_key.value);
         if (item.current.game_key.value == 0U || metadata == game_metadata_table.end() || !metadata->second.is_set) {
-            item.input.setstate(std::ios::failbit);
             item.remaining = 0U;
-            return false;
+            return tl::unexpected {error_code::io_failure};
         }
         --item.remaining;
         return true;
@@ -1323,215 +2045,35 @@ auto position_postings::merge_runs() -> result<void>
     auto compare = [&cursors](std::size_t left, std::size_t right) -> bool { return cursors[right].current < cursors[left].current; };
     std::vector<std::size_t> heap;
     for (std::size_t index = 0; index < cursors.size(); ++index) {
-        if (advance(cursors[index])) {
+        auto const more = advance(cursors[index]);
+        if (!more) {
+            return tl::unexpected {more.error()};
+        }
+        if (*more) {
             heap.push_back(index);
-        } else if (!cursors[index].input.good() && !cursors[index].input.eof()) {
-            return tl::unexpected {error_code::io_failure};
         }
     }
     std::ranges::make_heap(heap, compare);
 
-    std::ofstream output {temp_output_path, std::ios::binary | std::ios::trunc};
-    if (!output) {
+    auto out = artifact_writer {path_, metrics_};
+    if (!out.open()) {
         return tl::unexpected {error_code::io_failure};
     }
-    auto writer = buffered_file_writer {output};
-    // Placeholder header, patched after every section has closed successfully.
-    for (std::size_t index = 0; index < fixed_header_size; ++index) {
-        if (!writer.put_byte('\0')) {
-            return tl::unexpected {error_code::io_failure};
-        }
-    }
 
-    std::ofstream dirspool {dirspool_path, std::ios::binary | std::ios::trunc};
-    if (!dirspool) {
-        return tl::unexpected {error_code::io_failure};
-    }
-    auto dirspool_writer = buffered_file_writer {dirspool};
-
-    struct directory_entry
+    // The group being accumulated: all plies of one game at one hash.
+    auto have_group = false;
+    auto group_hash = zobrist_hash {};
+    auto group_game = game_id {};
+    std::vector<std::uint16_t> group_plies;
+    auto flush_group = [&]() -> bool
     {
-        zobrist_hash hash {};
-        std::uint64_t offset {};
-        std::uint64_t byte_length {};
-        std::uint64_t occurrence_count {};
-        std::uint32_t distinct_game_count {};
-        std::uint16_t min_ply {};
-        std::uint16_t max_ply {};
-    };
-
-    struct sparse_entry
-    {
-        zobrist_hash first_hash {};
-        std::uint64_t spool_offset {};
-        std::uint32_t byte_length {};
-        std::uint16_t entry_count {};
-    };
-
-    std::vector<directory_entry> pending_directory_entries;
-    pending_directory_entries.reserve(max_directory_block_entries);
-    std::vector<sparse_entry> sparse_entries;
-
-    // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- emits one self-contained block in persisted field order.
-    auto flush_directory_block = [&]() -> bool
-    {
-        if (pending_directory_entries.empty()) {
+        if (!have_group) {
             return true;
         }
-        auto const block_start = dirspool_writer.offset();
-        auto const& first = pending_directory_entries.front();
-        if (!dirspool_writer.write_fixed(first.hash.value) || !dirspool_writer.write_fixed(first.offset)
-            || !dirspool_writer.write_fixed(static_cast<std::uint16_t>(pending_directory_entries.size())))
-        {
-            return false;
-        }
-        auto const hash_delta_count = pending_directory_entries.size() - 1U;
-        auto const hash_exception_bitmap_size = (hash_delta_count + bitmap_bits_per_byte - 1U) / bitmap_bits_per_byte;
-        auto const occurrence_exception_bitmap_size = (pending_directory_entries.size() + bitmap_bits_per_byte - 1U) / bitmap_bits_per_byte;
-        metrics_.directory_block_header_bytes += directory_block_header_size;
-        metrics_.directory_bitmap_bytes += hash_exception_bitmap_size + occurrence_exception_bitmap_size;
-        auto hash_exception_bitmap = std::vector<std::uint8_t>(hash_exception_bitmap_size, 0U);
-        auto occurrence_exception_bitmap = std::vector<std::uint8_t>(occurrence_exception_bitmap_size, 0U);
-        auto hash_deltas = std::vector<std::uint64_t> {};
-        hash_deltas.reserve(hash_delta_count);
-        for (std::size_t index = 1; index < pending_directory_entries.size(); ++index) {
-            auto const hash_delta = pending_directory_entries[index].hash.value - pending_directory_entries[index - 1U].hash.value;
-            hash_deltas.push_back(hash_delta);
-            if ((hash_delta >> hash_delta_low_bits) != 0U) {
-                hash_exception_bitmap[(index - 1U) / bitmap_bits_per_byte] |=
-                    static_cast<std::uint8_t>(1U << ((index - 1U) % bitmap_bits_per_byte));
-            }
-        }
-        for (std::size_t index = 0; index < pending_directory_entries.size(); ++index) {
-            if (pending_directory_entries[index].occurrence_count != pending_directory_entries[index].distinct_game_count) {
-                occurrence_exception_bitmap[index / bitmap_bits_per_byte] |=
-                    static_cast<std::uint8_t>(1U << (index % bitmap_bits_per_byte));
-            }
-        }
-        for (auto const byte : hash_exception_bitmap) {
-            if (!dirspool_writer.put_byte(static_cast<char>(byte))) {
-                return false;
-            }
-        }
-        for (auto const byte : occurrence_exception_bitmap) {
-            if (!dirspool_writer.put_byte(static_cast<char>(byte))) {
-                return false;
-            }
-        }
-        for (auto const hash_delta : hash_deltas) {
-            auto low = hash_delta;
-            for (std::size_t byte_index = 0; byte_index < hash_delta_low_bytes; ++byte_index) {
-                if (!dirspool_writer.put_byte(static_cast<char>(low & byte_mask))) {
-                    return false;
-                }
-                low >>= byte_bits;
-            }
-        }
-        for (std::size_t index = 0; index < hash_deltas.size(); ++index) {
-            if ((hash_exception_bitmap[index / bitmap_bits_per_byte] & static_cast<std::uint8_t>(1U << (index % bitmap_bits_per_byte)))
-                    != 0U
-                && !dirspool_writer.write_uleb128(hash_deltas[index] >> hash_delta_low_bits))
-            {
-                return false;
-            }
-        }
-        for (std::size_t index = 0; index < pending_directory_entries.size(); ++index) {
-            auto const& entry = pending_directory_entries[index];
-            if (index > 0U) {
-                auto const& previous = pending_directory_entries[index - 1U];
-                auto const hash_delta = entry.hash.value - previous.hash.value;
-                metrics_.directory_hash_encoding_bytes += hash_delta_low_bytes;
-                if ((hash_delta >> hash_delta_low_bits) != 0U) {
-                    metrics_.directory_hash_encoding_bytes += uleb128_length(hash_delta >> hash_delta_low_bits);
-                }
-                metrics_.directory_hash_delta_over_32_bits += hash_delta > std::numeric_limits<std::uint32_t>::max() ? 1U : 0U;
-                metrics_.directory_hash_delta_over_40_bits += hash_delta >= hash_delta_40_bit_limit ? 1U : 0U;
-                metrics_.directory_hash_delta_over_48_bits += hash_delta >= hash_delta_48_bit_limit ? 1U : 0U;
-            }
-            metrics_.directory_posting_length_bytes += uleb128_length(entry.byte_length);
-            if (entry.occurrence_count != entry.distinct_game_count) {
-                metrics_.directory_occurrence_count_bytes += uleb128_length(entry.occurrence_count);
-            }
-            metrics_.directory_distinct_game_count_bytes += uleb128_length(entry.distinct_game_count);
-            metrics_.directory_equal_occurrence_game_count += entry.occurrence_count == entry.distinct_game_count ? 1U : 0U;
-            metrics_.directory_min_ply_bytes += uleb128_length(entry.min_ply);
-            metrics_.directory_max_ply_bytes += uleb128_length(entry.max_ply);
-            if (!dirspool_writer.write_uleb128(entry.byte_length) || !dirspool_writer.write_uleb128(entry.distinct_game_count)
-                || (entry.occurrence_count != entry.distinct_game_count && !dirspool_writer.write_uleb128(entry.occurrence_count))
-                || !dirspool_writer.write_uleb128(entry.min_ply) || !dirspool_writer.write_uleb128(entry.max_ply))
-            {
-                return false;
-            }
-        }
-        sparse_entries.push_back(sparse_entry {.first_hash = first.hash,
-                                               .spool_offset = block_start,
-                                               .byte_length = static_cast<std::uint32_t>(dirspool_writer.offset() - block_start),
-                                               .entry_count = static_cast<std::uint16_t>(pending_directory_entries.size())});
-        pending_directory_entries.clear();
-        return true;
-    };
-
-    // Active hash/game-group accumulation state for the current streaming
-    // posting block. Reset each time a new distinct hash starts.
-    auto have_active_hash = false;
-    auto active_hash = zobrist_hash {};
-    auto active_hash_offset = std::uint64_t {0};
-    auto active_occurrence_count = std::uint64_t {0};
-    auto active_distinct_game_count = std::uint32_t {0};
-    auto active_min_ply = std::uint16_t {0};
-    auto active_max_ply = std::uint16_t {0};
-    auto have_active_game = false;
-    auto active_game_id = game_id {};
-    auto have_flushed_game_in_hash = false;
-    auto previous_flushed_game_id = game_id {};
-    std::vector<std::uint16_t> active_plies;
-
-    auto flush_game_group = [&]() -> bool
-    {
-        if (!have_active_game) {
-            return true;
-        }
-        auto const delta = have_flushed_game_in_hash ? active_game_id.value - previous_flushed_game_id.value : active_game_id.value;
-        if (!writer.write_uleb128(delta) || !writer.write_uleb128(active_plies.size()) || !writer.write_uleb128(active_plies.front())) {
-            return false;
-        }
-        for (std::size_t index = 1; index < active_plies.size(); ++index) {
-            if (!writer.write_uleb128(active_plies[index] - active_plies[index - 1U])) {
-                return false;
-            }
-        }
-        have_flushed_game_in_hash = true;
-        previous_flushed_game_id = active_game_id;
-        have_active_game = false;
-        active_plies.clear();
-        return true;
-    };
-
-    auto distinct_hash_count = std::uint64_t {0};
-    auto total_occurrences = std::uint64_t {0};
-
-    auto flush_hash = [&]() -> bool
-    {
-        if (!have_active_hash) {
-            return true;
-        }
-        if (!flush_game_group()) {
-            return false;
-        }
-        pending_directory_entries.push_back(directory_entry {.hash = active_hash,
-                                                             .offset = active_hash_offset,
-                                                             .byte_length = writer.offset() - active_hash_offset,
-                                                             .occurrence_count = active_occurrence_count,
-                                                             .distinct_game_count = active_distinct_game_count,
-                                                             .min_ply = active_min_ply,
-                                                             .max_ply = active_max_ply});
-        ++distinct_hash_count;
-        have_active_hash = false;
-        have_flushed_game_in_hash = false;
-        if (pending_directory_entries.size() == max_directory_block_entries) {
-            return flush_directory_block();
-        }
-        return true;
+        auto const written = out.add_group(group_hash, group_game, group_plies);
+        have_group = false;
+        group_plies.clear();
+        return written;
     };
 
     auto previous = record {};
@@ -1542,42 +2084,28 @@ auto position_postings::merge_runs() -> result<void>
         heap.pop_back();
         auto const current = cursors[index].current;
         if (!have_previous || current != previous) {
-            if (!have_active_hash || current.hash != active_hash) {
-                if (!flush_hash()) {
-                    return tl::unexpected {error_code::io_failure};
-                }
-                have_active_hash = true;
-                active_hash = current.hash;
-                active_hash_offset = writer.offset();
-                active_occurrence_count = 0U;
-                active_distinct_game_count = 0U;
-                active_min_ply = current.ply;
-                active_max_ply = current.ply;
+            if (have_group && (current.hash != group_hash || current.game_key != group_game) && !flush_group()) {
+                return tl::unexpected {error_code::io_failure};
             }
-            if (!have_active_game || current.game_key != active_game_id) {
-                if (!flush_game_group()) {
-                    return tl::unexpected {error_code::io_failure};
-                }
-                have_active_game = true;
-                active_game_id = current.game_key;
-                ++active_distinct_game_count;
+            if (!have_group) {
+                have_group = true;
+                group_hash = current.hash;
+                group_game = current.game_key;
             }
-            active_plies.push_back(current.ply);
-            active_min_ply = std::min(active_min_ply, current.ply);
-            active_max_ply = std::max(active_max_ply, current.ply);
-            ++active_occurrence_count;
-            ++total_occurrences;
+            group_plies.push_back(current.ply);
             previous = current;
             have_previous = true;
         }
-        if (advance(cursors[index])) {
+        auto const more = advance(cursors[index]);
+        if (!more) {
+            return tl::unexpected {more.error()};
+        }
+        if (*more) {
             heap.push_back(index);
             std::ranges::push_heap(heap, compare);
-        } else if (!cursors[index].input.good() && !cursors[index].input.eof()) {
-            return tl::unexpected {error_code::io_failure};
         }
     }
-    if (!flush_hash() || !flush_directory_block()) {
+    if (!flush_group() || !out.close_postings()) {
         return tl::unexpected {error_code::io_failure};
     }
 
@@ -1595,132 +2123,245 @@ auto position_postings::merge_runs() -> result<void>
     }
     spill_paths_.clear();
 
-    auto const metadata_offset = writer.offset();
-    auto const metadata_write_started = std::chrono::steady_clock::now();
+    out.begin_metadata();
     std::vector<std::pair<std::uint32_t, game_metadata>> sorted_metadata {game_metadata_.begin(), game_metadata_.end()};
     std::ranges::sort(sorted_metadata, {}, [](auto const& item) -> std::uint32_t { return item.first; });
     for (auto const& [game_id_key, metadata] : sorted_metadata) {
-        auto flags = std::uint8_t {0};
-        if (metadata.white_elo) {
-            flags |= metadata_flag_white_elo;
-        }
-        if (metadata.black_elo) {
-            flags |= metadata_flag_black_elo;
-        }
-        if (!writer.write_fixed(game_id_key) || !writer.write_fixed(encode_result(metadata.result)) || !writer.write_fixed(flags)
-            || !writer.write_fixed(static_cast<std::uint16_t>(metadata.white_elo.value_or(0)))
-            || !writer.write_fixed(static_cast<std::uint16_t>(metadata.black_elo.value_or(0))))
-        {
+        if (!out.write_metadata_row(game_id {game_id_key}, metadata.result, metadata.white_elo, metadata.black_elo)) {
             return tl::unexpected {error_code::io_failure};
         }
     }
-    metrics_.metadata_write_elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - metadata_write_started);
-
-    auto const directory_write_started = std::chrono::steady_clock::now();
-    auto const directory_offset = writer.offset();
-    if (!writer.flush() || !dirspool_writer.flush()) {
-        return tl::unexpected {error_code::io_failure};
+    if (auto const finished = out.finish(indexed_game_count_, sorted_metadata.size()); !finished) {
+        return finished;
     }
-    dirspool.close();
-    if (!dirspool) {
-        return tl::unexpected {error_code::io_failure};
-    }
-    auto const directory_byte_length = dirspool_writer.offset();
-    if (directory_byte_length > 0U) {
-        // std::ostream::operator<<(streambuf*) sets failbit if it transfers
-        // zero characters, so an empty spool (no distinct hashes) must skip
-        // this copy entirely rather than being treated as a write failure.
-        std::ifstream const dirspool_input {dirspool_path, std::ios::binary};
-        if (!dirspool_input) {
-            return tl::unexpected {error_code::io_failure};
-        }
-        output << dirspool_input.rdbuf();
-        if (!output) {
-            return tl::unexpected {error_code::io_failure};
-        }
-    }
-    writer.skip_offset(directory_byte_length);
-    auto const sparse_offset = writer.offset();
-    for (auto const& entry : sparse_entries) {
-        auto const absolute_block_offset = directory_offset + entry.spool_offset;
-        if (!writer.write_fixed(entry.first_hash.value) || !writer.write_fixed(absolute_block_offset)
-            || !writer.write_fixed(entry.byte_length) || !writer.write_fixed(entry.entry_count))
-        {
-            return tl::unexpected {error_code::io_failure};
-        }
-    }
-    metrics_.directory_write_elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - directory_write_started);
-
-    auto const final_write_started = std::chrono::steady_clock::now();
-    if (!writer.flush()) {
-        return tl::unexpected {error_code::io_failure};
-    }
-    output.close();
-    if (!output) {
-        return tl::unexpected {error_code::io_failure};
-    }
-
-    {
-        std::fstream header_patch {temp_output_path, std::ios::binary | std::ios::in | std::ios::out};
-        if (!header_patch) {
-            return tl::unexpected {error_code::io_failure};
-        }
-        header_patch.seekp(0, std::ios::beg);
-        header_patch.write(magic.data(), static_cast<std::streamsize>(magic.size()));
-        if (!header_patch || !write_little_endian(header_patch, format_version)
-            || !write_little_endian(header_patch, static_cast<std::uint32_t>(fixed_header_size))
-            || !write_little_endian(header_patch, indexed_game_count_) || !write_little_endian(header_patch, total_occurrences)
-            || !write_little_endian(header_patch, distinct_hash_count) || !write_little_endian(header_patch, metadata_offset)
-            || !write_little_endian(header_patch, static_cast<std::uint64_t>(sorted_metadata.size()))
-            || !write_little_endian(header_patch, directory_offset) || !write_little_endian(header_patch, directory_byte_length)
-            || !write_little_endian(header_patch, sparse_offset)
-            || !write_little_endian(header_patch, static_cast<std::uint64_t>(sparse_entries.size())))
-        {
-            return tl::unexpected {error_code::io_failure};
-        }
-        header_patch.close();
-        if (!header_patch) {
-            return tl::unexpected {error_code::io_failure};
-        }
-    }
-
-    {
-        auto staged = position_postings {temp_output_path};
-        if (auto const validation = staged.open(); !validation) {
-            return tl::unexpected {validation.error()};
-        }
-    }
-
-    std::error_code rename_error;
-    std::filesystem::rename(temp_output_path, path_, rename_error);
-    if (rename_error) {
-        return tl::unexpected {error_code::io_failure};
-    }
-
-    std::error_code size_error;
-    auto const final_size = std::filesystem::file_size(path_, size_error);
-    if (size_error) {
-        return tl::unexpected {error_code::io_failure};
-    }
-    metrics_.final_write_elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - final_write_started);
-    metrics_.merge_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(directory_write_started - merge_started);
-    metrics_.occurrence_count = total_occurrences;
-    metrics_.distinct_hash_count = distinct_hash_count;
-    metrics_.posting_bytes = metadata_offset - fixed_header_size;
-    metrics_.metadata_bytes = directory_offset - metadata_offset;
-    metrics_.directory_bytes = directory_byte_length;
-    metrics_.sparse_directory_bytes = sparse_entries.size() * sparse_record_size;
+    metrics_.merge_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(out.directory_write_started() - merge_started);
     // All spill runs, the completed posting section, and the directory spool
-    // coexist immediately before consumed spills are removed.
-    metrics_.peak_temp_bytes = metrics_.spill_bytes + fixed_header_size + metrics_.posting_bytes + directory_byte_length;
-    metrics_.final_artifact_bytes = final_size;
+    // coexisted immediately before consumed spills were removed.
+    metrics_.peak_temp_bytes = metrics_.spill_bytes + fixed_header_size + metrics_.posting_bytes + metrics_.directory_bytes;
     return {};
-    // cleanup_guard removes the now-consumed spill runs and .dirspool file
-    // here (temp_output_path is already gone via the rename above; removing
-    // an absent path is a harmless no-op).
+    // cleanup_guard removes the now-consumed spill runs here (the writer already removed its staging files).
+}
+
+auto position_postings::replay_rows(replay_game_record const& record) -> result<std::vector<position_row>>
+{
+    return replay_rows_impl<false>(record.id, record.result, record.white_elo, record.black_elo, record.moves);
+}
+
+auto position_postings::replay_rows(game_id const document, game const& source) -> result<std::vector<position_row>>
+{
+    return replay_rows_impl<true>(document, source.result, source.white.elo, source.black.elo, source.moves);
+}
+
+auto position_postings::document_id_bounds() const noexcept -> std::optional<document_bounds>
+{
+    if (!is_open_ || metadata_.empty()) {
+        return std::nullopt;
+    }
+    return document_bounds {.first = metadata_.front().id, .last = metadata_.back().id};
+}
+
+auto position_postings::has_document(game_id const game) const noexcept -> bool
+{
+    return std::ranges::binary_search(metadata_, game, {}, [](auto const& record) -> game_id { return record.id; });
+}
+
+auto position_postings::prepare_merge(std::span<position_postings const* const> const sources) -> result<position_postings_merge_plan>
+{
+    if (sources.empty()) {
+        return tl::unexpected {error {error_code::invalid_argument, "a merge needs at least one source"}};
+    }
+    auto total_documents = std::size_t {0};
+    for (auto const* const reader : sources) {
+        if (reader == nullptr || !reader->is_open_) {
+            return tl::unexpected {error {error_code::invalid_argument, "a merge source is missing or not open"}};
+        }
+        total_documents += reader->metadata_.size();
+    }
+    auto plan = position_postings_merge_plan {};
+    plan.sources_.reserve(sources.size());
+    plan.live_.reserve(total_documents);
+    for (auto const* const reader : sources) {
+        auto source = position_postings_merge_plan::source {.path = reader->path_,
+                                                            .sparse_directory = reader->sparse_directory_,
+                                                            .posting_end = reader->metadata_offset_,
+                                                            .occurrence_count = reader->occurrence_count_,
+                                                            .distinct_hash_count = reader->distinct_hash_count_,
+                                                            .live_ids = {},
+                                                            .retired_ids = {}};
+        auto const already_merged = plan.live_.size();
+        for (auto const& record : reader->metadata_) {
+            if (record.retired) {
+                source.retired_ids.push_back(record.id);
+                continue;
+            }
+            source.live_ids.push_back(record.id);
+            plan.live_.push_back(position_metadata_after_image {.id = record.id,
+                                                                .content_revision = 1,
+                                                                .result = record.result,
+                                                                .white_elo = record.white_elo,
+                                                                .black_elo = record.black_elo,
+                                                                .retired = false});
+        }
+        std::ranges::inplace_merge(plan.live_.begin(),
+                                   plan.live_.begin() + static_cast<std::ptrdiff_t>(already_merged),
+                                   plan.live_.end(),
+                                   {},
+                                   &position_metadata_after_image::id);
+        plan.sources_.push_back(std::move(source));
+    }
+    for (std::size_t index = 1; index < plan.live_.size(); ++index) {
+        if (plan.live_[index - 1U].id == plan.live_[index].id) {
+            return tl::unexpected {error {error_code::duplicate, "a game is live in more than one merge source"}};
+        }
+    }
+    for (auto const& source : plan.sources_) {
+        for (auto const retired : source.retired_ids) {
+            if (std::ranges::binary_search(plan.live_, retired, {}, &position_metadata_after_image::id)) {
+                return tl::unexpected {error {error_code::duplicate, "a live game names a retired document of another merge source"}};
+            }
+        }
+    }
+    return plan;
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- k-way merge of validated posting streams, one hash at a time.
+auto position_postings::merge(position_postings_merge_plan const& plan,
+                              std::filesystem::path path,
+                              position_postings_build_metrics* const metrics) -> result<void>
+{
+    auto const started = std::chrono::steady_clock::now();
+    if (plan.sources_.empty()) {
+        return tl::unexpected {error {error_code::invalid_argument, "a merge needs at least one source"}};
+    }
+    for (auto const& source : plan.sources_) {
+        std::error_code same_error;
+        if (path.lexically_normal() == source.path.lexically_normal() || std::filesystem::equivalent(path, source.path, same_error)) {
+            return tl::unexpected {error {error_code::invalid_argument, "a merge cannot overwrite one of its sources"}};
+        }
+    }
+
+    auto local_metrics = position_postings_build_metrics {};
+    local_metrics.game_count = plan.live_.size();
+    auto out = artifact_writer {std::move(path), local_metrics};
+
+    std::vector<merge_source> sources;
+    sources.reserve(plan.sources_.size());
+    for (auto const& source : plan.sources_) {
+        sources.emplace_back(merge_source_layout {.path = &source.path,
+                                                  .sparse_directory = source.sparse_directory,
+                                                  .posting_end = source.posting_end,
+                                                  .occurrence_count = source.occurrence_count,
+                                                  .distinct_hash_count = source.distinct_hash_count,
+                                                  .live_ids = source.live_ids,
+                                                  .retired_ids = source.retired_ids});
+    }
+    for (auto& source : sources) {
+        if (auto const opened = source.open(); !opened) {
+            return tl::unexpected {opened.error()};
+        }
+    }
+    if (!out.open()) {
+        return tl::unexpected {error_code::io_failure};
+    }
+
+    struct active_source
+    {
+        std::size_t index {};
+        bool has_group {false};
+    };
+
+    std::vector<active_source> active;
+    active.reserve(sources.size());
+    for (;;) {
+        auto next_hash = std::optional<zobrist_hash> {};
+        for (auto const& source : sources) {
+            if (source.has_hash() && (!next_hash || source.hash() < *next_hash)) {
+                next_hash = source.hash();
+            }
+        }
+        if (!next_hash) {
+            break;
+        }
+        active.clear();
+        for (std::size_t index = 0; index < sources.size(); ++index) {
+            if (sources[index].has_hash() && sources[index].hash() == *next_hash) {
+                auto& source = sources[index];
+                if (auto const begun = source.begin_block(); !begun) {
+                    return tl::unexpected {begun.error()};
+                }
+                auto const first = source.next_live_group();
+                if (!first) {
+                    return tl::unexpected {first.error()};
+                }
+                active.push_back(active_source {.index = index, .has_group = *first});
+            }
+        }
+        // Live ids are disjoint across sources, so the smallest current id is unique and the groups come out
+        // in ascending game order whichever source order the plan has.
+        for (;;) {
+            active_source* lowest = nullptr;
+            for (auto& item : active) {
+                if (item.has_group && (lowest == nullptr || sources[item.index].id() < sources[lowest->index].id())) {
+                    lowest = &item;
+                }
+            }
+            if (lowest == nullptr) {
+                break;
+            }
+            auto& source = sources[lowest->index];
+            if (!out.add_group(*next_hash, source.id(), source.plies())) {
+                return tl::unexpected {error_code::io_failure};
+            }
+            auto const more = source.next_live_group();
+            if (!more) {
+                return tl::unexpected {more.error()};
+            }
+            lowest->has_group = *more;
+        }
+        for (auto const& item : active) {
+            if (auto const finished = sources[item.index].finish_hash(); !finished) {
+                return tl::unexpected {finished.error()};
+            }
+        }
+    }
+    if (!out.close_postings()) {
+        return tl::unexpected {error_code::io_failure};
+    }
+    out.begin_metadata();
+    for (auto const& image : plan.live_) {
+        if (!out.write_metadata_row(image.id, image.result, image.white_elo, image.black_elo)) {
+            return tl::unexpected {error_code::io_failure};
+        }
+    }
+    if (auto const finished = out.finish(plan.live_.size(), plan.live_.size()); !finished) {
+        return finished;
+    }
+    for (auto const& source : sources) {
+        local_metrics.input_occurrence_count += source.input_occurrences();
+    }
+    local_metrics.merge_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(out.directory_write_started() - started);
+    if (auto const log = spdlog::get("motif.db"); log != nullptr) {
+        log->info("position_postings merge sources {} games {} input_occurrences {} occurrences {} hashes {} merge_ms {} metadata_ms {} "
+                  "directory_ms {} write_ms {} posting_bytes {} metadata_bytes {} directory_bytes {} sparse_bytes {} artifact_bytes {}",
+                  plan.sources_.size(),
+                  local_metrics.game_count,
+                  local_metrics.input_occurrence_count,
+                  local_metrics.occurrence_count,
+                  local_metrics.distinct_hash_count,
+                  local_metrics.merge_elapsed.count(),
+                  local_metrics.metadata_write_elapsed.count(),
+                  local_metrics.directory_write_elapsed.count(),
+                  local_metrics.final_write_elapsed.count(),
+                  local_metrics.posting_bytes,
+                  local_metrics.metadata_bytes,
+                  local_metrics.directory_bytes,
+                  local_metrics.sparse_directory_bytes,
+                  local_metrics.final_artifact_bytes);
+    }
+    if (metrics != nullptr) {
+        *metrics = local_metrics;
+    }
+    return {};
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- open() validates every section boundary before trusting any count.

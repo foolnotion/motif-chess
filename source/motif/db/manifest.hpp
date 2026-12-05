@@ -25,11 +25,14 @@ namespace motif::db
 // Payload version 1: one postings segment at the covered sequence, an optional
 // v5 tree checkpoint at that same sequence, no chains. Payload version 2 adds a
 // postings metadata chain, tree patch runs, a child-frequency mode and v6 tree
-// checkpoints. Writers emit version 2 only when a payload needs it (see
-// required_payload_version); readers accept both, and a build that only knows
-// version 1 rejects version 2 as schema_mismatch instead of ignoring patches.
+// checkpoints. Payload version 3 adds several disjoint postings segments and
+// quiet metadata intervals (see postings_metadata_chain). Writers emit the lowest
+// version a payload needs (see required_payload_version); readers accept all
+// three, and a build that does not know a version rejects it as schema_mismatch
+// instead of ignoring segments, patches or quiet intervals.
 inline constexpr std::uint32_t snapshot_payload_version_1 = 1;
 inline constexpr std::uint32_t snapshot_payload_version_2 = 2;
+inline constexpr std::uint32_t snapshot_payload_version_3 = 3;
 inline constexpr std::string_view postings_artifact_prefix = "positions.postings.";
 inline constexpr std::string_view tree_artifact_prefix = "opening_tree.idx.";
 inline constexpr std::string_view postings_metadata_artifact_prefix = "positions.metadata.";
@@ -46,6 +49,11 @@ inline constexpr std::uint32_t tree_patch_format_version = 1;
 inline constexpr std::uint32_t index_semantics_version = 1;
 // Decoder bound on a chain's length (the soft/hard admission caps are lower).
 inline constexpr std::size_t max_patch_chain_runs = 256;
+// Bound on the postings segments of one payload (version 3).
+inline constexpr std::size_t max_postings_segments = 64;
+// Quiet intervals sit between runs (never adjacent to each other), so a valid
+// chain holds at most one more than its runs.
+inline constexpr std::size_t max_quiet_intervals = max_patch_chain_runs + 1;
 
 // FNV-1a 64-bit, the artifact and payload checksum. Not authentication: it
 // detects accidental corruption only.
@@ -101,15 +109,37 @@ struct patch_run_descriptor
     auto operator==(patch_run_descriptor const&) const -> bool = default;
 };
 
-// Sparse per-game metadata after-images layered over the segment's embedded
-// metadata: an optional accumulated checkpoint starting at the segment's source
-// sequence, then runs, together reaching the snapshot's coverage.
+// A half-open sequence interval (from_exclusive_seq, to_inclusive_seq].
+struct sequence_interval
+{
+    std::uint64_t from_exclusive_seq {};
+    std::uint64_t to_inclusive_seq {};
+
+    auto operator==(sequence_interval const&) const -> bool = default;
+};
+
+// Sparse per-game metadata after-images layered over the segments' embedded
+// metadata: an optional accumulated checkpoint starting at the earliest segment
+// source sequence, then runs and quiet intervals, which together tile the
+// sequence range up to the snapshot's coverage without gap or overlap.
+//
+// A quiet interval (payload version 3) is a range of mutations that did not touch
+// the metadata of any document already in a segment, so it needs no run file. It
+// is not an artifact. Quiet intervals are listed in ascending order and are
+// coalesced: two quiet intervals are never adjacent, and a quiet interval never
+// overlaps the checkpoint or a run. Runs alone still chain contiguously when
+// `quiet` is empty (versions 1 and 2).
 struct postings_metadata_chain
 {
     std::optional<patch_run_descriptor> checkpoint;
     std::vector<patch_run_descriptor> runs;
+    std::vector<sequence_interval> quiet;
 
-    [[nodiscard]] auto empty() const noexcept -> bool { return !checkpoint && runs.empty(); }
+    [[nodiscard]] auto empty() const noexcept -> bool { return !checkpoint && runs.empty() && quiet.empty(); }
+
+    // True when some artifact (checkpoint or run) may rewrite document metadata.
+    // Quiet intervals never do.
+    [[nodiscard]] auto has_patches() const noexcept -> bool { return checkpoint.has_value() || !runs.empty(); }
 
     auto operator==(postings_metadata_chain const&) const -> bool = default;
 };
@@ -196,13 +226,16 @@ struct db_manifest
         return payload.segments.empty() ? nullptr : payload.segments.data();
     }
 
+    [[nodiscard]] auto postings_segments() const noexcept -> std::span<postings_segment const> { return payload.segments; }
+
     [[nodiscard]] auto tree() const noexcept -> tree_descriptor const* { return payload.tree ? &*payload.tree : nullptr; }
 };
 
-// The lowest payload version able to express payload: 2 when it carries a
+// The lowest payload version able to express payload: 3 when it carries more than
+// one postings segment or any quiet interval; otherwise 2 when it carries a
 // metadata chain, tree patch runs, a non-default child-frequency mode or a
-// checkpoint that is not v5, otherwise 1 (so bundles that need nothing new keep
-// their PR 5 bytes).
+// checkpoint that is not v5; otherwise 1 (so bundles that need nothing new keep
+// their earlier bytes).
 auto required_payload_version(snapshot_payload const& payload) noexcept -> std::uint32_t;
 
 // Every artifact descriptor the payload references, in a fixed order.
@@ -216,9 +249,11 @@ auto referenced_artifact_filenames(snapshot_payload const& payload) -> std::vect
 // strings so no consumer rounds at 2^53) in required_payload_version's form.
 auto encode_payload(snapshot_payload const& payload) -> result<std::string>;
 
-// Strict decode of version 1 or 2: unknown fields, unknown payload semantics,
-// more than one segment, nonconforming ids/filenames/counters are all rejected;
-// version 1 additionally rejects any chain. An unsupported payload_version is
+// Strict decode of version 1, 2 or 3: unknown fields, unknown payload semantics,
+// nonconforming ids/filenames/counters are all rejected. Versions 1 and 2 hold
+// at most one segment (more is schema_mismatch) and no quiet intervals; version 1
+// additionally rejects any chain. Version 3 holds 1..max_postings_segments
+// segments (0 for an unbuilt payload). An unsupported payload_version is
 // schema_mismatch; malformed content is io_failure.
 auto decode_payload(std::uint32_t payload_version, std::string_view payload_json) -> result<snapshot_payload>;
 

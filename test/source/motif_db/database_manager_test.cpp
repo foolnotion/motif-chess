@@ -604,7 +604,7 @@ TEST_CASE("database_manager::rebuild_position_postings rejects out-of-range elo"
     auto mgr = motif::db::database_manager::create(tdir.path, "elo-range-db");
     REQUIRE(mgr.has_value());
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-    REQUIRE(mgr->insert_game(test_game).has_value());
+    motif_test::insert_canonical_only(*mgr, test_game);
 
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     auto rebuild_res = mgr->rebuild_position_postings();
@@ -1018,9 +1018,9 @@ TEST_CASE("database_manager::close keeps the published baseline and does not ref
         auto mgr = motif::db::database_manager::create(tdir.path, "count-db");
         REQUIRE(mgr.has_value());
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-        REQUIRE(mgr->insert_game(make_one_move_game("A", "B")).has_value());
+        motif_test::insert_canonical_only(*mgr, make_one_move_game("A", "B"));
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-        REQUIRE(mgr->insert_game(make_one_move_game("C", "D")).has_value());
+        motif_test::insert_canonical_only(*mgr, make_one_move_game("C", "D"));
     }  // close() called here
 
     // The cache mirrors SQLite's snapshot row: still the generation published at
@@ -1178,7 +1178,7 @@ TEST_CASE("database_manager::open rebuilds postings automatically when the snaps
         // Insert without rebuilding: the bundle now has 1 game but its
         // published postings generation still covers sequence 0 and 0 games.
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
-        REQUIRE(mgr->insert_game(make_one_move_game("W", "B")).has_value());
+        motif_test::insert_canonical_only(*mgr, make_one_move_game("W", "B"));
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
         mgr->close();
     }

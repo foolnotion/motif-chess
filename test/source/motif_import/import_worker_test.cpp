@@ -301,6 +301,40 @@ TEST_CASE("import_worker: duplicate game returns error_code::duplicate", "[motif
     mgr.close();
 }
 
+TEST_CASE("import_worker: provenance supplied up front is stored, and the default stays imported", "[motif-import]")
+{
+    tmp_dir const tdir {"provenance"};
+    auto mgr = motif::db::database_manager::create(tdir.path, "test").value();  // NOLINT(bugprone-unchecked-optional-access)
+
+    motif::import::import_worker worker {mgr};
+
+    auto const default_game = make_game("Player A", "Player B", pgn::result::draw, {make_move(1, "e4"), make_move(1, "e5")});
+    auto const manual_game = make_game("Player C", "Player D", pgn::result::draw, {make_move(1, "d4"), make_move(1, "d5")});
+
+    auto const imported = worker.process(default_game);
+    REQUIRE(imported.has_value());
+    auto const imported_provenance = mgr.store().get_provenance(imported->game_id);
+    REQUIRE(imported_provenance.has_value());
+    CHECK(imported_provenance->source_type == "imported");
+    CHECK_FALSE(imported_provenance->source_label.has_value());
+    CHECK(imported_provenance->review_status == "new");
+
+    auto const manual = worker.process(manual_game,
+                                       motif::db::game_provenance {
+                                           .source_type = "manual",
+                                           .source_label = "my notes",
+                                           .review_status = "studied",
+                                       });
+    REQUIRE(manual.has_value());
+    auto const manual_provenance = mgr.store().get_provenance(manual->game_id);
+    REQUIRE(manual_provenance.has_value());
+    CHECK(manual_provenance->source_type == "manual");
+    CHECK(manual_provenance->source_label == std::optional<std::string> {"my notes"});
+    CHECK(manual_provenance->review_status == "studied");
+
+    mgr.close();
+}
+
 // ── AC4: %clk comment is silently ignored ────────────────────────────────────
 
 TEST_CASE("import_worker: %clk annotation is silently ignored", "[motif-import]")

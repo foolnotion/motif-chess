@@ -17,6 +17,7 @@
 
 #include "motif/db/error.hpp"
 #include "motif/db/fault_injection.hpp"
+#include "motif/db/published_snapshot.hpp"
 #include "motif/db/schema.hpp"
 #include "motif/db/sqlite_impl.hpp"
 #include "motif/db/sqlite_util.hpp"
@@ -45,9 +46,12 @@ struct game_writer::impl
     // NOLINTNEXTLINE(readability-make-member-function-const) — modifies DB state through raw ptr
     auto deduplicate() -> result<dedup_summary>;
     // NOLINTNEXTLINE(readability-make-member-function-const) — modifies DB state through raw ptr
-    auto begin_transaction() -> result<void>;
+    auto begin_transaction(transaction_mode mode) -> result<void>;
     // NOLINTNEXTLINE(readability-make-member-function-const) — modifies DB state through raw ptr
     auto commit_transaction() -> result<void>;
+    // NOLINTNEXTLINE(readability-make-member-function-const) — modifies DB state through raw ptr
+    auto prepare_commit() -> result<prepared_commit>;
+    auto finish_external_commit() noexcept -> void;
     // NOLINTNEXTLINE(readability-make-member-function-const) — modifies DB state through raw ptr
     auto rollback_transaction() noexcept -> void;
     void clear_insert_caches() noexcept;
@@ -71,6 +75,12 @@ struct game_writer::impl
     void note_data_changed() noexcept { data_revision_.fetch_add(1, std::memory_order_relaxed); }
 
     auto bump_mutation_seq() -> result<void>;
+
+    // The commit-time writes shared by commit_transaction() and
+    // prepare_commit(): the allocator high-water mark, then (if the batch made
+    // an index-relevant change) the single sequence advance. Both go into the
+    // still-open transaction. Does not roll back on failure; callers do.
+    auto persist_and_advance() -> result<void>;
 
     // Durable game-ID allocator (bundle_meta.next_game_id). reserve_game_id()
     // returns the next unused ID without consuming it; confirm_game_id()
@@ -149,6 +159,10 @@ struct game_writer::impl
     // may not commit.
     bool canonical_changed_ {false};
     bool batch_poisoned_ {false};
+    // Set by prepare_commit(): the allocator and the sequence have been
+    // written for this batch, so nothing more may be recorded and
+    // commit_transaction() must not write them again.
+    std::optional<prepared_commit> prepared_;
     // Bumped by every successful canonical change of any kind (indexed or not)
     // and by batch commit/rollback; see game_writer::data_revision().
     std::atomic<std::uint64_t> data_revision_ {0};
@@ -291,9 +305,19 @@ void game_writer::clear_insert_caches() noexcept
     impl_->clear_insert_caches();
 }
 
-auto game_writer::begin_transaction() -> result<void>
+auto game_writer::begin_transaction(transaction_mode const mode) -> result<void>
 {
-    return impl_->begin_transaction();
+    return impl_->begin_transaction(mode);
+}
+
+auto game_writer::prepare_commit() -> result<prepared_commit>
+{
+    return impl_->prepare_commit();
+}
+
+auto game_writer::finish_external_commit() noexcept -> void
+{
+    impl_->finish_external_commit();
 }
 
 auto game_writer::commit_transaction() -> result<void>
@@ -452,9 +476,10 @@ void game_writer::impl::discard_game_id_counter() noexcept
     next_game_id_dirty_ = false;
 }
 
-auto game_writer::impl::begin_transaction() -> result<void>
+auto game_writer::impl::begin_transaction(transaction_mode const mode) -> result<void>
 {
-    if (sqlite3_exec(db_, "BEGIN;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+    auto const* const begin_sql = mode == transaction_mode::immediate ? "BEGIN IMMEDIATE;" : "BEGIN;";
+    if (sqlite3_exec(db_, begin_sql, nullptr, nullptr, nullptr) != SQLITE_OK) {
         return tl::unexpected {error_code::io_failure};
     }
     // Reload once per batch rather than trusting the standalone-insert cache:
@@ -464,6 +489,7 @@ auto game_writer::impl::begin_transaction() -> result<void>
     batch_open_ = true;
     canonical_changed_ = false;
     batch_poisoned_ = false;
+    prepared_.reset();
     return {};
 }
 
@@ -491,6 +517,10 @@ auto game_writer::impl::bump_mutation_seq() -> result<void>
 auto game_writer::impl::record_canonical_change() -> result<void>
 {
     if (batch_open_) {
+        if (prepared_) {
+            // The one sequence advance of this batch has been spent.
+            return tl::unexpected {error {error_code::invalid_argument, "batch is already prepared for commit"}};
+        }
         // One advance per transaction: commit_transaction() bumps once for
         // however many changes the batch made.
         canonical_changed_ = true;
@@ -513,13 +543,72 @@ void game_writer::impl::note_failed_operation() noexcept
     }
 }
 
+auto game_writer::impl::persist_and_advance() -> result<void>
+{
+    if (auto persisted = persist_game_id_counter(); !persisted) {
+        return persisted;
+    }
+    if (canonical_changed_) {
+        return bump_mutation_seq();
+    }
+    return {};
+}
+
+auto game_writer::impl::prepare_commit() -> result<prepared_commit>
+{
+    if (!batch_open_) {
+        return tl::unexpected {error {error_code::invalid_argument, "no writer-owned batch is open"}};
+    }
+    if (batch_poisoned_) {
+        rollback_transaction();
+        return tl::unexpected {error {error_code::io_failure, "batch contained a failed operation and can only be rolled back"}};
+    }
+    if (prepared_) {
+        return *prepared_;
+    }
+    // Fail closed, exactly like a failed commit_transaction(): a half-written
+    // transaction must not survive for anyone to COMMIT.
+    auto const fail = [this](error err) -> result<prepared_commit>
+    {
+        rollback_transaction();
+        return tl::unexpected {std::move(err)};
+    };
+    if (auto written = persist_and_advance(); !written) {
+        return fail(written.error());
+    }
+    auto const sequence = read_mutation_seq(db_);
+    if (!sequence) {
+        return fail(sequence.error());
+    }
+    prepared_ = prepared_commit {.mutation_seq = *sequence, .advanced = canonical_changed_};
+    return *prepared_;
+}
+
+auto game_writer::impl::finish_external_commit() noexcept -> void
+{
+    if (!batch_open_) {
+        return;
+    }
+    if (!prepared_) {
+        // Caller bug (see the header): the counter was never written, so the
+        // cache may be ahead of the table.
+        discard_game_id_counter();
+    }
+    batch_open_ = false;
+    note_data_changed();
+    canonical_changed_ = false;
+    batch_poisoned_ = false;
+    prepared_.reset();
+}
+
 auto game_writer::impl::commit_transaction() -> result<void>
 {
     // The batch ends with this call whether or not COMMIT succeeds. Persisting
     // the high-water mark and the sequence here, before COMMIT, ties both to
     // the same transaction as the rows they cover. After a successful COMMIT
     // the in-memory counter equals the table, so it stays cached; after any
-    // failure it is dropped and reloaded from the table.
+    // failure it is dropped and reloaded from the table. A batch already
+    // prepared by prepare_commit() has made both writes and only COMMITs.
     if (batch_poisoned_) {
         rollback_transaction();
         return tl::unexpected {error {error_code::io_failure, "batch contained a failed operation and can only be rolled back"}};
@@ -531,13 +620,9 @@ auto game_writer::impl::commit_transaction() -> result<void>
         rollback_transaction();
         return tl::unexpected {std::move(err)};
     };
-    auto const persisted = persist_game_id_counter();
-    if (!persisted) {
-        return fail_commit(persisted.error());
-    }
-    if (canonical_changed_) {
-        if (auto bumped = bump_mutation_seq(); !bumped) {
-            return fail_commit(bumped.error());
+    if (!prepared_) {
+        if (auto written = persist_and_advance(); !written) {
+            return fail_commit(written.error());
         }
     }
     if (fault::inject(fault::point::before_canonical_commit, fault::artifact_kind::none, 0, db_) == fault::fault_action::fail_io) {
@@ -550,6 +635,7 @@ auto game_writer::impl::commit_transaction() -> result<void>
     batch_open_ = false;
     note_data_changed();
     canonical_changed_ = false;
+    prepared_.reset();
     // A hook cannot undo a committed transaction; the point exists for crash tests.
     static_cast<void>(fault::inject(fault::point::after_canonical_commit));
     return {};
@@ -569,6 +655,7 @@ auto game_writer::impl::rollback_transaction() noexcept -> void
     note_data_changed();
     canonical_changed_ = false;
     batch_poisoned_ = false;
+    prepared_.reset();
     discard_game_id_counter();
     // The rolled-back transaction may have inserted (and cached the id of) a
     // player/event/tag row that no longer exists; a later insert reusing
@@ -697,6 +784,9 @@ auto game_writer::impl::insert_game_tags(game_id gid, std::vector<std::pair<std:
 
 auto game_writer::impl::insert(game const& src_game) -> result<game_id>
 {
+    if (prepared_) {
+        return tl::unexpected {error {error_code::invalid_argument, "batch is already prepared for commit"}};
+    }
     mutation_scope txn {db_, batch_open_};
     allocation_scope id_scope {*this};
     if (!txn.began()) {
@@ -840,6 +930,9 @@ auto game_writer::impl::insert(game const& src_game) -> result<game_id>
 
 auto game_writer::impl::insert_raw(game const& src_game) -> result<game_id>
 {
+    if (prepared_) {
+        return tl::unexpected {error {error_code::invalid_argument, "batch is already prepared for commit"}};
+    }
     mutation_scope txn {db_, batch_open_};
     if (!txn.began()) {
         return tl::unexpected {error_code::io_failure};

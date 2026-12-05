@@ -18,8 +18,11 @@ add_executable(motif_db_test
     source/motif_db/manifest_test.cpp
     source/motif_db/database_manager_test.cpp
     source/motif_db/database_publication_test.cpp
+    source/motif_db/incremental_insert_test.cpp
     source/motif_db/mutation_sequence_test.cpp
     source/motif_db/position_postings_test.cpp
+    source/motif_db/position_postings_replay_test.cpp
+    source/motif_db/postings_segment_set_test.cpp
     source/motif_db/opening_tree_index_test.cpp
     source/motif_db/resource_governor_test.cpp
     source/motif_db/opening_tree_raw_test.cpp

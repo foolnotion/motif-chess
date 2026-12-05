@@ -20,6 +20,8 @@ namespace motif::db
 {
 
 class game_store;
+struct replay_game_record;
+class position_postings_merge_plan;
 
 // On-disk format version of a postings artifact; recorded in the published
 // snapshot descriptor so an artifact this build cannot read is never trusted.
@@ -158,6 +160,42 @@ class position_postings
     [[nodiscard]] auto append(std::span<position_row const> rows) -> result<void>;
     [[nodiscard]] auto finalize() -> result<void>;
     [[nodiscard]] auto open() -> result<void>;
+
+    // True once open() (or a build that ended in one) has succeeded; an artifact with zero documents is open too.
+    [[nodiscard]] auto is_open() const noexcept -> bool { return is_open_; }
+
+    // The position rows one game contributes to a postings artifact, exactly as build() derives them from a
+    // store: ply 0 is the start position and ply i the position after the i-th move, every row carrying the
+    // game's result and ratings. Feeding these to append() for each game and then finalize() produces the same
+    // artifact build() would for those games. Errors (io_failure): a rating outside 16 bits, or more than 65535 moves (the last ply must
+    // fit 16 bits). The game overload replays untrusted input and checks every move for legality: an illegal move word is invalid_argument
+    // (nothing aborts, no rows are returned). The record overload replays moves already stored in the database and applies them unchecked.
+    // The caller must still give every game a nonzero, unique id (append rejects 0 and inconsistent metadata).
+    [[nodiscard]] static auto replay_rows(replay_game_record const& record) -> result<std::vector<position_row>>;
+    [[nodiscard]] static auto replay_rows(game_id document, game const& source) -> result<std::vector<position_row>>;
+
+    // Streaming, bounded-memory compaction of several opened artifacts into ONE version-6 artifact, without
+    // replaying any game. Two steps so the long step needs no access to the readers:
+    //
+    // prepare_merge snapshots every source's effective metadata (overlay applied, retired documents dropped)
+    // and directory layout; no file I/O, memory O(documents). Call it under the serialization the caller uses
+    // against apply_metadata_overlay/install_metadata_update. Errors: invalid_argument (no source, a null or
+    // unopened one), duplicate (a game is live in two sources, or a live game names a retired document of
+    // another source). Sources may come in any order.
+    [[nodiscard]] static auto prepare_merge(std::span<position_postings const* const> sources) -> result<position_postings_merge_plan>;
+    // merge writes the live games of the plan's sources to `path` (atomically, via .tmp/.dirspool and a rename,
+    // validating the staged file by opening it): every occurrence of a live game, in (hash, game id, ply)
+    // order, with the metadata the plan captured; retired games vanish and a hash that only retired games
+    // reached is absent. It reads only the immutable source files, through fixed buffers plus one game's plies
+    // per source, and decodes and validates EVERY posting block of every source completely (framing, ordering,
+    // occurrence counts, ply envelopes, documents unknown to the source's table => schema_mismatch), including
+    // blocks whose games are all retired. The plan holds no pointers into the readers, so the readers may serve
+    // queries, receive overlay installs or even be destroyed while it runs, but their files must stay intact
+    // until it returns. Metadata changes made after prepare_merge are NOT in the output (see
+    // position_postings_merge_plan::live_metadata). `path` must not be a source's path (invalid_argument).
+    [[nodiscard]] static auto merge(position_postings_merge_plan const& plan,
+                                    std::filesystem::path path,
+                                    position_postings_build_metrics* metrics = nullptr) -> result<void>;
     [[nodiscard]] auto occurrences(zobrist_hash hash, std::size_t limit = 0, std::size_t offset = 0) const
         -> result<std::vector<position_match>>;
     // Returns the first (lowest-ply) occurrence for each requested game ID.
@@ -192,6 +230,20 @@ class position_postings
 
     // Documents the metadata overlay has retired (removed games).
     [[nodiscard]] auto retired_game_count() const noexcept -> std::uint64_t { return retired_count_; }
+
+    // The smallest and largest document id the artifact holds, retired documents INCLUDED (the baseline
+    // table is immutable, so these never change after open()); nullopt for an artifact with no documents
+    // or one that is not open. Lets a caller that orders segments by id range reason about every document
+    // a segment can ever answer for, not just the currently live ones.
+    struct document_bounds
+    {
+        game_id first {};
+        game_id last {};
+    };
+
+    [[nodiscard]] auto document_id_bounds() const noexcept -> std::optional<document_bounds>;
+    // True when the artifact holds a document with this id, live or retired.
+    [[nodiscard]] auto has_document(game_id game) const noexcept -> bool;
 
     // Metadata overlay. The artifact's embedded per-game metadata is the
     // baseline; the certified chain of after-images is applied on top.
@@ -307,6 +359,38 @@ class position_postings
     std::uint64_t sparse_offset_ {};
     std::uint64_t distinct_hash_count_ {};
     std::uint64_t occurrence_count_ {};
+};
+
+// The captured state of a set of position_postings readers for position_postings::merge: private copies of
+// each source's layout and document standing, plus the merged effective metadata of their live games.
+class position_postings_merge_plan
+{
+  public:
+    [[nodiscard]] auto source_count() const noexcept -> std::size_t { return sources_.size(); }
+
+    [[nodiscard]] auto live_game_count() const noexcept -> std::uint64_t { return live_.size(); }
+
+    // The effective metadata of every live game at snapshot time, ascending by id: exactly the baseline the
+    // merged artifact will carry. A caller that keeps serving edits while merging compares the sources'
+    // current metadata with this and applies the difference to the merged reader before publishing it.
+    [[nodiscard]] auto live_metadata() const noexcept -> std::span<position_metadata_after_image const> { return live_; }
+
+  private:
+    friend class position_postings;
+
+    struct source
+    {
+        std::filesystem::path path;
+        std::vector<position_postings::sparse_entry> sparse_directory;
+        std::uint64_t posting_end {};
+        std::uint64_t occurrence_count {};
+        std::uint64_t distinct_hash_count {};
+        std::vector<game_id> live_ids;
+        std::vector<game_id> retired_ids;
+    };
+
+    std::vector<source> sources_;
+    std::vector<position_metadata_after_image> live_;
 };
 
 }  // namespace motif::db

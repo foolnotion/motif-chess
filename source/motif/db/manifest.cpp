@@ -182,6 +182,35 @@ struct wire_payload_v2
     std::optional<wire_tree_v2> tree;
 };
 
+// Payload version 3 wire model: version 2's shape with several segments and a list
+// of quiet intervals in the metadata chain. The tree is unchanged from version 2.
+struct wire_interval
+{
+    std::string from_exclusive_seq;
+    std::string to_inclusive_seq;
+};
+
+struct wire_metadata_chain_v3
+{
+    std::optional<wire_run> checkpoint;
+    std::vector<wire_run> patch_runs;
+    std::vector<wire_interval> quiet_intervals;
+};
+
+struct wire_postings_v3
+{
+    std::vector<wire_segment> segments;
+    wire_metadata_chain_v3 metadata;
+};
+
+struct wire_payload_v3
+{
+    wire_bundle bundle;
+    wire_semantics index_semantics;
+    wire_postings_v3 postings;
+    std::optional<wire_tree_v2> tree;
+};
+
 struct wire_envelope
 {
     std::uint32_t schema_version {};
@@ -201,8 +230,10 @@ namespace
 using manifest_wire::wire_bundle;
 using manifest_wire::wire_checkpoint;
 using manifest_wire::wire_envelope;
+using manifest_wire::wire_interval;
 using manifest_wire::wire_payload;
 using manifest_wire::wire_payload_v2;
+using manifest_wire::wire_payload_v3;
 using manifest_wire::wire_run;
 using manifest_wire::wire_segment;
 using manifest_wire::wire_semantics;
@@ -341,10 +372,31 @@ auto to_wire_semantics() -> wire_semantics
                            .metadata_encoding = std::string {metadata_encoding_name}};
 }
 
+auto to_wire_bundle(snapshot_payload const& payload) -> wire_bundle
+{
+    return {.id = payload.bundle.id, .name = payload.bundle.name, .created_at = payload.bundle.created_at};
+}
+
+auto to_wire_tree_v2(tree_descriptor const& tree) -> wire_tree_v2
+{
+    auto checkpoint = to_wire(tree.checkpoint);
+    checkpoint.base_mutation_seq = std::to_string(tree.base_mutation_seq);
+    auto wire_tree = wire_tree_v2 {.covered_mutation_seq = std::to_string(tree.covered_mutation_seq),
+                                   .max_root_ply = tree.max_root_ply,
+                                   .completeness_policy = tree.completeness_policy,
+                                   .child_frequency_mode = std::string {to_string(tree.child_frequency_mode)},
+                                   .checkpoint = std::move(checkpoint),
+                                   .patch_runs = {}};
+    for (auto const& run : tree.patch_runs) {
+        wire_tree.patch_runs.push_back(to_wire_run(run));
+    }
+    return wire_tree;
+}
+
 auto to_wire_v2(snapshot_payload const& payload) -> wire_payload_v2
 {
     wire_payload_v2 wire;
-    wire.bundle = {.id = payload.bundle.id, .name = payload.bundle.name, .created_at = payload.bundle.created_at};
+    wire.bundle = to_wire_bundle(payload);
     wire.index_semantics = to_wire_semantics();
     wire.postings.segments = to_wire_segments(payload);
     if (payload.metadata.checkpoint) {
@@ -354,19 +406,29 @@ auto to_wire_v2(snapshot_payload const& payload) -> wire_payload_v2
         wire.postings.metadata.patch_runs.push_back(to_wire_run(run));
     }
     if (payload.tree) {
-        auto const& tree = *payload.tree;
-        auto checkpoint = to_wire(tree.checkpoint);
-        checkpoint.base_mutation_seq = std::to_string(tree.base_mutation_seq);
-        auto wire_tree = wire_tree_v2 {.covered_mutation_seq = std::to_string(tree.covered_mutation_seq),
-                                       .max_root_ply = tree.max_root_ply,
-                                       .completeness_policy = tree.completeness_policy,
-                                       .child_frequency_mode = std::string {to_string(tree.child_frequency_mode)},
-                                       .checkpoint = std::move(checkpoint),
-                                       .patch_runs = {}};
-        for (auto const& run : tree.patch_runs) {
-            wire_tree.patch_runs.push_back(to_wire_run(run));
-        }
-        wire.tree = std::move(wire_tree);
+        wire.tree = to_wire_tree_v2(*payload.tree);
+    }
+    return wire;
+}
+
+auto to_wire_v3(snapshot_payload const& payload) -> wire_payload_v3
+{
+    wire_payload_v3 wire;
+    wire.bundle = to_wire_bundle(payload);
+    wire.index_semantics = to_wire_semantics();
+    wire.postings.segments = to_wire_segments(payload);
+    if (payload.metadata.checkpoint) {
+        wire.postings.metadata.checkpoint = to_wire_run(*payload.metadata.checkpoint);
+    }
+    for (auto const& run : payload.metadata.runs) {
+        wire.postings.metadata.patch_runs.push_back(to_wire_run(run));
+    }
+    for (auto const& interval : payload.metadata.quiet) {
+        wire.postings.metadata.quiet_intervals.push_back(wire_interval {.from_exclusive_seq = std::to_string(interval.from_exclusive_seq),
+                                                                        .to_inclusive_seq = std::to_string(interval.to_inclusive_seq)});
+    }
+    if (payload.tree) {
+        wire.tree = to_wire_tree_v2(*payload.tree);
     }
     return wire;
 }
@@ -441,10 +503,12 @@ auto decode_runs(std::vector<wire_run> const& wires,
     return runs;
 }
 
-// Bundle identity, index semantics and the postings segment: identical in both
-// payload versions.
-auto decode_common(wire_semantics const& semantics, wire_bundle const& bundle, std::vector<wire_segment> const& segments)
-    -> result<snapshot_payload>
+// Bundle identity, index semantics and the postings segments: identical in every
+// payload version except for how many segments are allowed.
+auto decode_common(wire_semantics const& semantics,
+                   wire_bundle const& bundle,
+                   std::vector<wire_segment> const& segments,
+                   std::size_t const max_segments) -> result<snapshot_payload>
 {
     if (semantics.version != index_semantics_version || semantics.scope != scope_name || semantics.initial_position != initial_position_name
         || semantics.occurrence_locator != occurrence_locator_name || semantics.metadata_encoding != metadata_encoding_name)
@@ -458,8 +522,11 @@ auto decode_common(wire_semantics const& semantics, wire_bundle const& bundle, s
     snapshot_payload payload;
     payload.bundle = {.id = bundle.id, .name = bundle.name, .created_at = bundle.created_at};
 
-    if (segments.size() > 1) {
-        return tl::unexpected {error {error_code::schema_mismatch, "snapshot payload holds at most one postings segment"}};
+    if (segments.size() > max_segments) {
+        if (max_segments == 1) {
+            return tl::unexpected {error {error_code::schema_mismatch, "snapshot payload holds at most one postings segment"}};
+        }
+        return fail("too many postings segments");
     }
     for (auto const& segment : segments) {
         auto artifact = decode_artifact(segment.id,
@@ -497,7 +564,7 @@ auto decode_common(wire_semantics const& semantics, wire_bundle const& bundle, s
 // checkpoint, no metadata chain and no patch runs.
 auto decode_wire(wire_payload const& wire) -> result<snapshot_payload>
 {
-    auto payload = decode_common(wire.index_semantics, wire.bundle, wire.postings.segments);
+    auto payload = decode_common(wire.index_semantics, wire.bundle, wire.postings.segments, 1);
     if (!payload) {
         return payload;
     }
@@ -533,62 +600,118 @@ auto decode_wire(wire_payload const& wire) -> result<snapshot_payload>
     return payload;
 }
 
+// The tree descriptor of payload versions 2 and 3: a v5 or v6 checkpoint, a
+// child-frequency mode and patch runs.
+auto decode_tree_v2(wire_tree_v2 const& tree) -> result<tree_descriptor>
+{
+    auto checkpoint = decode_artifact(tree.checkpoint.id,
+                                      tree.checkpoint.filename,
+                                      tree.checkpoint.format,
+                                      tree.checkpoint.format_version,
+                                      tree.checkpoint.size_bytes,
+                                      tree.checkpoint.checksum_algorithm,
+                                      tree.checkpoint.checksum,
+                                      tree_artifact_prefix,
+                                      tree_format_name,
+                                      {opening_tree_index_legacy_format_version, opening_tree_index_format_version});
+    if (!checkpoint) {
+        return tl::unexpected {checkpoint.error()};
+    }
+    auto const covered = parse_counter(tree.covered_mutation_seq);
+    auto const base = parse_counter(tree.checkpoint.base_mutation_seq);
+    auto const mode = parse_child_frequency_mode(tree.child_frequency_mode);
+    if (!covered || !base || !mode || tree.completeness_policy != tree_completeness_policy_name) {
+        return fail("invalid tree descriptor");
+    }
+    auto runs = decode_runs(tree.patch_runs, tree_patch_artifact_prefix, tree_patch_format_name, tree_patch_format_version);
+    if (!runs) {
+        return tl::unexpected {runs.error()};
+    }
+    return tree_descriptor {.covered_mutation_seq = *covered,
+                            .max_root_ply = tree.max_root_ply,
+                            .completeness_policy = tree.completeness_policy,
+                            .checkpoint = std::move(*checkpoint),
+                            .base_mutation_seq = *base,
+                            .child_frequency_mode = *mode,
+                            .patch_runs = std::move(*runs)};
+}
+
+// The checkpoint and runs of a metadata chain (quiet intervals are version 3 only).
+auto decode_metadata_chain(std::optional<wire_run> const& wire_checkpoint, std::vector<wire_run> const& wire_runs)
+    -> result<postings_metadata_chain>
+{
+    auto chain = postings_metadata_chain {};
+    if (wire_checkpoint) {
+        auto checkpoint = decode_run(
+            *wire_checkpoint, postings_metadata_artifact_prefix, postings_metadata_format_name, postings_metadata_format_version);
+        if (!checkpoint) {
+            return tl::unexpected {checkpoint.error()};
+        }
+        chain.checkpoint = std::move(*checkpoint);
+    }
+    auto runs = decode_runs(wire_runs, postings_metadata_artifact_prefix, postings_metadata_format_name, postings_metadata_format_version);
+    if (!runs) {
+        return tl::unexpected {runs.error()};
+    }
+    chain.runs = std::move(*runs);
+    return chain;
+}
+
 // Payload version 2: the normalized form with a metadata chain, tree patch runs,
 // a child-frequency mode, and a v5 or v6 tree checkpoint.
 auto decode_wire_v2(wire_payload_v2 const& wire) -> result<snapshot_payload>
 {
-    auto payload = decode_common(wire.index_semantics, wire.bundle, wire.postings.segments);
+    auto payload = decode_common(wire.index_semantics, wire.bundle, wire.postings.segments, 1);
+    if (!payload) {
+        return payload;
+    }
+    auto chain = decode_metadata_chain(wire.postings.metadata.checkpoint, wire.postings.metadata.patch_runs);
+    if (!chain) {
+        return tl::unexpected {chain.error()};
+    }
+    payload->metadata = std::move(*chain);
+    if (wire.tree) {
+        auto tree = decode_tree_v2(*wire.tree);
+        if (!tree) {
+            return tl::unexpected {tree.error()};
+        }
+        payload->tree = std::move(*tree);
+    }
+    return payload;
+}
+
+// Payload version 3: version 2 plus up to max_postings_segments segments and
+// quiet intervals. Interval order and tiling are checked by validate_manifest.
+auto decode_wire_v3(wire_payload_v3 const& wire) -> result<snapshot_payload>
+{
+    auto payload = decode_common(wire.index_semantics, wire.bundle, wire.postings.segments, max_postings_segments);
     if (!payload) {
         return payload;
     }
     auto const& metadata = wire.postings.metadata;
-    if (metadata.checkpoint) {
-        auto checkpoint = decode_run(
-            *metadata.checkpoint, postings_metadata_artifact_prefix, postings_metadata_format_name, postings_metadata_format_version);
-        if (!checkpoint) {
-            return tl::unexpected {checkpoint.error()};
+    auto chain = decode_metadata_chain(metadata.checkpoint, metadata.patch_runs);
+    if (!chain) {
+        return tl::unexpected {chain.error()};
+    }
+    payload->metadata = std::move(*chain);
+    if (metadata.quiet_intervals.size() > max_quiet_intervals) {
+        return fail("too many quiet intervals");
+    }
+    payload->metadata.quiet.reserve(metadata.quiet_intervals.size());
+    for (auto const& interval : metadata.quiet_intervals) {
+        auto const from_seq = parse_counter(interval.from_exclusive_seq);
+        auto const to_seq = parse_counter(interval.to_inclusive_seq);
+        if (!from_seq || !to_seq) {
+            return fail("invalid quiet interval");
         }
-        payload->metadata.checkpoint = std::move(*checkpoint);
+        payload->metadata.quiet.push_back(sequence_interval {.from_exclusive_seq = *from_seq, .to_inclusive_seq = *to_seq});
     }
-    auto metadata_runs = decode_runs(
-        metadata.patch_runs, postings_metadata_artifact_prefix, postings_metadata_format_name, postings_metadata_format_version);
-    if (!metadata_runs) {
-        return tl::unexpected {metadata_runs.error()};
-    }
-    payload->metadata.runs = std::move(*metadata_runs);
-
     if (wire.tree) {
-        auto const& tree = *wire.tree;
-        auto checkpoint = decode_artifact(tree.checkpoint.id,
-                                          tree.checkpoint.filename,
-                                          tree.checkpoint.format,
-                                          tree.checkpoint.format_version,
-                                          tree.checkpoint.size_bytes,
-                                          tree.checkpoint.checksum_algorithm,
-                                          tree.checkpoint.checksum,
-                                          tree_artifact_prefix,
-                                          tree_format_name,
-                                          {opening_tree_index_legacy_format_version, opening_tree_index_format_version});
-        if (!checkpoint) {
-            return tl::unexpected {checkpoint.error()};
+        auto tree = decode_tree_v2(*wire.tree);
+        if (!tree) {
+            return tl::unexpected {tree.error()};
         }
-        auto const covered = parse_counter(tree.covered_mutation_seq);
-        auto const base = parse_counter(tree.checkpoint.base_mutation_seq);
-        auto const mode = parse_child_frequency_mode(tree.child_frequency_mode);
-        if (!covered || !base || !mode || tree.completeness_policy != tree_completeness_policy_name) {
-            return fail("invalid tree descriptor");
-        }
-        auto runs = decode_runs(tree.patch_runs, tree_patch_artifact_prefix, tree_patch_format_name, tree_patch_format_version);
-        if (!runs) {
-            return tl::unexpected {runs.error()};
-        }
-        payload->tree = tree_descriptor {.covered_mutation_seq = *covered,
-                                         .max_root_ply = tree.max_root_ply,
-                                         .completeness_policy = tree.completeness_policy,
-                                         .checkpoint = std::move(*checkpoint),
-                                         .base_mutation_seq = *base,
-                                         .child_frequency_mode = *mode,
-                                         .patch_runs = std::move(*runs)};
+        payload->tree = std::move(*tree);
     }
     return payload;
 }
@@ -615,33 +738,65 @@ auto collect_descriptors(snapshot_payload const& payload) -> std::vector<artifac
     return all;
 }
 
-auto interval_is_valid(patch_run_descriptor const& run) -> bool
+auto interval_is_valid(std::uint64_t const from_exclusive, std::uint64_t const to_inclusive) -> bool
 {
-    return run.from_exclusive_seq < run.to_inclusive_seq && run.to_inclusive_seq <= counter_max;
+    return from_exclusive < to_inclusive && to_inclusive <= counter_max;
 }
 
-// A chain of runs must start exactly at `baseline` (after the optional
-// checkpoint, which itself starts there) and be contiguous. Returns where it
-// ends.
+// A chain must start exactly at `baseline` (the optional checkpoint, which itself
+// starts there, comes first) and tile the sequence range: each step is the next
+// run or the next quiet interval beginning where the previous piece ended. A
+// piece that begins elsewhere is a gap or an overlap; two quiet intervals in a
+// row are not coalesced. Returns where the chain ends.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- one walk over the chain whose branches are the contiguity rules.
 auto validate_chain(std::uint64_t const baseline,
                     std::optional<patch_run_descriptor> const& checkpoint,
-                    std::vector<patch_run_descriptor> const& runs) -> result<std::uint64_t>
+                    std::vector<patch_run_descriptor> const& runs,
+                    std::vector<sequence_interval> const& quiet) -> result<std::uint64_t>
 {
     if (runs.size() > max_patch_chain_runs) {
         return fail("too many patch runs");
     }
+    if (quiet.size() > max_quiet_intervals) {
+        return fail("too many quiet intervals");
+    }
     auto cursor = baseline;
     if (checkpoint) {
-        if (!interval_is_valid(*checkpoint) || checkpoint->from_exclusive_seq != cursor) {
+        if (!interval_is_valid(checkpoint->from_exclusive_seq, checkpoint->to_inclusive_seq) || checkpoint->from_exclusive_seq != cursor) {
             return fail("metadata checkpoint does not start at its baseline");
         }
         cursor = checkpoint->to_inclusive_seq;
     }
-    for (auto const& run : runs) {
-        if (!interval_is_valid(run) || run.from_exclusive_seq != cursor) {
-            return fail("patch runs are not a contiguous chain");
+    auto next_run = runs.begin();
+    auto next_quiet = quiet.begin();
+    auto after_quiet = false;
+    while (next_run != runs.end() || next_quiet != quiet.end()) {
+        auto const run_here = next_run != runs.end() && next_run->from_exclusive_seq == cursor;
+        auto const quiet_here = next_quiet != quiet.end() && next_quiet->from_exclusive_seq == cursor;
+        if (run_here && quiet_here) {
+            return fail("quiet interval overlaps a patch run");
         }
-        cursor = run.to_inclusive_seq;
+        if (run_here) {
+            if (!interval_is_valid(next_run->from_exclusive_seq, next_run->to_inclusive_seq)) {
+                return fail("patch runs are not a contiguous chain");
+            }
+            cursor = next_run->to_inclusive_seq;
+            after_quiet = false;
+            ++next_run;
+        } else if (quiet_here) {
+            if (after_quiet) {
+                return fail("adjacent quiet intervals are not coalesced");
+            }
+            if (!interval_is_valid(next_quiet->from_exclusive_seq, next_quiet->to_inclusive_seq)) {
+                return fail("invalid quiet interval");
+            }
+            cursor = next_quiet->to_inclusive_seq;
+            after_quiet = true;
+            ++next_quiet;
+        } else {
+            return fail(quiet.empty() ? "patch runs are not a contiguous chain"
+                                      : "patch runs and quiet intervals are not a contiguous chain");
+        }
     }
     return cursor;
 }
@@ -652,7 +807,7 @@ auto validate_tree_chain(tree_descriptor const& tree, std::uint64_t const covere
     if (tree.covered_mutation_seq > covered || tree.base_mutation_seq > tree.covered_mutation_seq) {
         return fail("tree descriptor disagrees with snapshot coverage");
     }
-    auto const tree_end = validate_chain(tree.base_mutation_seq, std::nullopt, tree.patch_runs);
+    auto const tree_end = validate_chain(tree.base_mutation_seq, std::nullopt, tree.patch_runs, {});
     if (!tree_end) {
         return tl::unexpected {tree_end.error()};
     }
@@ -679,6 +834,7 @@ auto validate_unique_artifacts(snapshot_payload const& payload) -> result<void>
 
 // Cross-field invariants that must hold for any stored or about-to-be-stored
 // snapshot. Validation against the live mutation sequence is the manager's.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- a flat list of independent cross-field invariants.
 auto validate_manifest(db_manifest const& manifest) -> result<void>
 {
     if (manifest.publication_generation > counter_max || manifest.canonical_game_count > counter_max
@@ -687,6 +843,11 @@ auto validate_manifest(db_manifest const& manifest) -> result<void>
         return fail("snapshot counter out of range");
     }
     auto const& payload = manifest.payload;
+    // Several segments and quiet intervals exist only in payload version 3; an
+    // older version never carries them, whatever the typed payload says.
+    if (manifest.payload_version < snapshot_payload_version_3 && (payload.segments.size() > 1 || !payload.metadata.quiet.empty())) {
+        return fail("snapshot payload version below 3 holds one postings segment and no quiet intervals");
+    }
     if (!manifest.covered_mutation_seq) {
         if (!payload.segments.empty() || payload.tree || !payload.metadata.empty()) {
             return fail("unbuilt snapshot must not reference artifacts");
@@ -694,20 +855,34 @@ auto validate_manifest(db_manifest const& manifest) -> result<void>
         return {};
     }
     auto const covered = *manifest.covered_mutation_seq;
-    if (payload.segments.size() != 1) {
-        return fail("built snapshot must reference exactly one postings segment");
+    if (payload.segments.empty() || payload.segments.size() > max_postings_segments) {
+        return fail("built snapshot must reference between one and 64 postings segments");
     }
-    auto const& segment = payload.segments.front();
-    // Without a metadata chain every document of the segment is a live game. Removed
-    // games are retired documents (tombstones in the chain) that stay in the segment,
-    // so a chain can only lower the live count below the segment's document count; the
-    // exact figure is verified against the chain when the readers load.
-    if (segment.document_count < manifest.canonical_game_count
-        || (payload.metadata.empty() && segment.document_count != manifest.canonical_game_count) || segment.source_mutation_seq > covered)
+    // The chain starts at the earliest segment source; the live document total is
+    // summed with an overflow check (counters stay within int64).
+    auto baseline = payload.segments.front().source_mutation_seq;
+    auto total_documents = std::uint64_t {0};
+    for (auto const& segment : payload.segments) {
+        if (segment.source_mutation_seq > covered) {
+            return fail("postings segment disagrees with snapshot coverage");
+        }
+        if (segment.document_count > counter_max - total_documents) {
+            return fail("postings segment document counts overflow");
+        }
+        total_documents += segment.document_count;
+        baseline = std::min(baseline, segment.source_mutation_seq);
+    }
+    // Without a patch (checkpoint or run) every document of the segments is a live
+    // game; quiet intervals never change a document. Removed games are retired
+    // documents (tombstones in a patch) that stay in a segment, so patches can only
+    // lower the live count below the segments' document total; the exact figure is
+    // verified against the chain when the readers load.
+    if (total_documents < manifest.canonical_game_count
+        || (!payload.metadata.has_patches() && total_documents != manifest.canonical_game_count))
     {
         return fail("postings segment disagrees with snapshot coverage");
     }
-    auto const metadata_end = validate_chain(segment.source_mutation_seq, payload.metadata.checkpoint, payload.metadata.runs);
+    auto const metadata_end = validate_chain(baseline, payload.metadata.checkpoint, payload.metadata.runs, payload.metadata.quiet);
     if (!metadata_end) {
         return tl::unexpected {metadata_end.error()};
     }
@@ -721,7 +896,7 @@ auto validate_manifest(db_manifest const& manifest) -> result<void>
     }
     if (manifest.payload_version == snapshot_payload_version_1) {
         // Version 1 predates chains: everything is at the baseline.
-        if (segment.source_mutation_seq != covered
+        if (payload.segments.front().source_mutation_seq != covered
             || (payload.tree && payload.tree->base_mutation_seq != payload.tree->covered_mutation_seq))
         {
             return fail("snapshot payload version 1 holds no patch chains");
@@ -820,6 +995,9 @@ auto now_iso8601() -> std::string
 
 auto required_payload_version(snapshot_payload const& payload) noexcept -> std::uint32_t
 {
+    if (payload.segments.size() > 1 || !payload.metadata.quiet.empty()) {
+        return snapshot_payload_version_3;
+    }
     auto const tree_needs_v2 = payload.tree
         && (payload.tree->checkpoint.format_version != opening_tree_index_legacy_format_version || !payload.tree->patch_runs.empty()
             || payload.tree->child_frequency_mode != tree_child_frequency_mode::checkpoint
@@ -848,9 +1026,15 @@ auto referenced_artifact_filenames(snapshot_payload const& payload) -> std::vect
 auto encode_payload(snapshot_payload const& payload) -> result<std::string>
 {
     std::string buffer;
-    auto const failed = required_payload_version(payload) == snapshot_payload_version_2
-        ? static_cast<bool>(glz::write_json(to_wire_v2(payload), buffer))
-        : static_cast<bool>(glz::write_json(to_wire(payload), buffer));
+    auto const version = required_payload_version(payload);
+    auto failed = false;
+    if (version == snapshot_payload_version_3) {
+        failed = static_cast<bool>(glz::write_json(to_wire_v3(payload), buffer));
+    } else if (version == snapshot_payload_version_2) {
+        failed = static_cast<bool>(glz::write_json(to_wire_v2(payload), buffer));
+    } else {
+        failed = static_cast<bool>(glz::write_json(to_wire(payload), buffer));
+    }
     if (failed) {
         return fail("snapshot payload serialization failed");
     }
@@ -872,6 +1056,13 @@ auto decode_payload(std::uint32_t const payload_version, std::string_view const 
             return fail("snapshot payload is malformed");
         }
         return decode_wire_v2(wire);
+    }
+    if (payload_version == snapshot_payload_version_3) {
+        wire_payload_v3 wire;
+        if (glz::read<strict_read_opts>(wire, payload_json)) {
+            return fail("snapshot payload is malformed");
+        }
+        return decode_wire_v3(wire);
     }
     return tl::unexpected {error {error_code::schema_mismatch, "unsupported snapshot payload version"}};
 }

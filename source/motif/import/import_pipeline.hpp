@@ -83,7 +83,22 @@ class import_pipeline
   public:
     explicit import_pipeline(motif::db::database_manager& dbm) noexcept;
 
-    // Fresh import of pgn_path into the bound database.
+    // Import of pgn_path into the bound database; resumes an interrupted import of
+    // the same source.
+    //
+    // Three ingest paths, chosen once at the start:
+    //   * indexed -- the bundle holds games, its postings are usable and cover it,
+    //     its identity index is present and build_position_postings_after_import is
+    //     set (a fresh run and a resume alike). Games are appended in batches of
+    //     batch_size through database_manager::append_games(): each batch is one
+    //     atomic commit that also publishes the postings (and tree, when the bundle
+    //     has one) covering it, so the indexes stay usable at every batch boundary
+    //     and no identity index is dropped or rebuilt. Duplicates are skipped per
+    //     game. No postings metrics are reported; a tree is built afterwards only
+    //     when build_opening_tree_index_after_import is set and none is usable.
+    //   * raw -- any other fresh run: rows are ingested without an identity check,
+    //     duplicates are removed in one pass and the indexes are rebuilt once.
+    //   * checked -- any other resume: the same, with checked inserts.
     [[nodiscard]] auto run(std::filesystem::path const& pgn_path, import_config const& config = {}) -> result<import_summary>;
 
     // Resume from <db-dir>/import.checkpoint.json. Returns io_failure if

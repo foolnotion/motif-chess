@@ -1707,6 +1707,21 @@ TEST_CASE("opening_stats::query with valid postings reports zero total_games for
     CHECK(stats->continuations.empty());
 }
 
+namespace
+{
+
+// A canonical-only write: one committed writer batch that advances the mutation sequence but publishes nothing, leaving the
+// postings stale. insert_game() publishes incrementally and cannot produce that state.
+void insert_canonical_only(motif::db::database_manager& manager, motif::db::game const& game)
+{
+    auto const scope = manager.lock_generation();
+    REQUIRE(manager.writer().begin_transaction().has_value());
+    REQUIRE(manager.writer().insert(game).has_value());
+    REQUIRE(manager.writer().commit_transaction().has_value());
+}
+
+}  // namespace
+
 TEST_CASE("opening_stats::query fails closed once postings go stale and recovers after rebuild", "[motif-search][opening_stats][postings]")
 {
     // A game lands directly in SQLite without a postings rebuild:
@@ -1732,9 +1747,13 @@ TEST_CASE("opening_stats::query fails closed once postings go stale and recovers
     REQUIRE(stats_before.has_value());
     CHECK(stats_before->total_games == 1U);
 
-    auto const second_game_id = manager->insert_game(make_game(
-        {.sans = {"d4", "d5"}, .result = "0-1", .white_elo = white_elo_mid, .black_elo = black_elo_other, .eco = {}, .opening_name = {}}));
-    REQUIRE(second_game_id.has_value());
+    insert_canonical_only(*manager,
+                          make_game({.sans = {"d4", "d5"},
+                                     .result = "0-1",
+                                     .white_elo = white_elo_mid,
+                                     .black_elo = black_elo_other,
+                                     .eco = {},
+                                     .opening_name = {}}));
 
     // SQLite now has 2 games but postings still describe 1 (their old
     // coverage): the summary must be an error, not "hash absent", and the
@@ -1782,14 +1801,13 @@ TEST_CASE("a canonical mutation invalidates same-count postings after replacemen
     auto const old_after_removal = motif::search::opening_stats::query(*manager, old_hash);
     REQUIRE(old_after_removal.has_value());
     CHECK(old_after_removal->total_games == 0U);
-    REQUIRE(manager
-                ->insert_game(make_game({.sans = {"d4", "d5", "c4"},
-                                         .result = "0-1",
-                                         .white_elo = white_elo_mid,
-                                         .black_elo = black_elo_other,
-                                         .eco = {},
-                                         .opening_name = {}}))
-                .has_value());
+    insert_canonical_only(*manager,
+                          make_game({.sans = {"d4", "d5", "c4"},
+                                     .result = "0-1",
+                                     .white_elo = white_elo_mid,
+                                     .black_elo = black_elo_other,
+                                     .eco = {},
+                                     .opening_name = {}}));
 
     auto const old_stats_before_rebuild = motif::search::opening_stats::query(*manager, old_hash);
     REQUIRE_FALSE(old_stats_before_rebuild.has_value());

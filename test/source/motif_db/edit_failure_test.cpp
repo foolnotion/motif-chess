@@ -1182,7 +1182,10 @@ TEST_CASE("reimporting a rating-corrected game is skipped as a duplicate and kee
     CHECK(env.manager->store().count_games().value_or(-1) == *games_before + 1);  // NOLINT(bugprone-unchecked-optional-access)
     // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
     CHECK(second->value != edit_bundle::id_of(index).value);
-    CHECK_FALSE(env.status().postings_usable);  // the insert is a PR 5 mutation: the baseline is stale until rebuilt
+    // The insert publishes incrementally: the indexes stay usable and cover the new mutation.
+    CHECK(env.status().postings_usable);
+    CHECK(env.status().tree_usable);
+    CHECK(env.status().covered_mutation_seq == std::optional<std::uint64_t> {env.status().mutation_seq});
 }
 
 // ── Reader exclusion, copies, caches ─────────────────────────────────────────
