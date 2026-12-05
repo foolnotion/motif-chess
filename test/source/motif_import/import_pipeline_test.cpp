@@ -1498,6 +1498,46 @@ TEST_CASE("import_pipeline: re-importing a stored source into an indexed bundle 
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros dominate this test's score.
+TEST_CASE("import_pipeline: zero batch_size on an indexed bundle still appends one game per round", "[motif-import][incremental]")
+{
+    auto const tmp = std::filesystem::temp_directory_path() / "ipl_indexed_zero_batch";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    auto mgr = make_indexed_bundle(tmp);
+    auto const second_pgn = tmp / "second.pgn";
+    {
+        std::ofstream out {second_pgn};
+        out << four_new_games_pgn();
+    }
+
+    motif::import::import_config const zero_batch {
+        .num_workers = 1,
+        .num_lines = 4,
+        .batch_size = 0,
+    };
+    {
+        motif::import::import_pipeline pipeline {mgr};
+        auto const summary = pipeline.run(second_pgn, zero_batch);
+        REQUIRE(summary.has_value());
+        CHECK(summary->total_attempted == 4);
+        CHECK(summary->committed == 4);
+        CHECK(summary->skipped == 0);
+        CHECK(summary->errors == 0);
+        CHECK_FALSE(summary->position_postings_metrics.has_value());
+    }
+    CHECK_FALSE(std::filesystem::exists(motif::import::checkpoint_path(mgr.dir())));
+    auto const stored = mgr.store().count_games();
+    REQUIRE(stored.has_value());
+    CHECK(*stored == 7);
+    check_indexes_cover_bundle(mgr);
+    CHECK(start_position_matches(mgr) == 7U);
+
+    mgr.close();
+    std::filesystem::remove_all(tmp);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertion macros dominate this test's score.
 TEST_CASE("import_pipeline: a cancel on an indexed bundle leaves committed batches indexed and resume appends the rest",
           "[motif-import][incremental]")
 {

@@ -1999,7 +1999,9 @@ auto position_postings::merge_runs() -> result<void>
     };
 
     auto const& game_metadata_table = game_metadata_;
-    auto advance = [&game_metadata_table](cursor& item) -> bool
+    // A run holds exactly the record count its header promised, so a read that falls short of it (EOF included)
+    // or a record naming an unknown game is a damaged run, never a clean end: false only when the run is drained.
+    auto advance = [&game_metadata_table](cursor& item) -> result<bool>
     {
         if (item.remaining == 0U) {
             return false;
@@ -2010,7 +2012,7 @@ auto position_postings::merge_runs() -> result<void>
             item.input.read(item.buffer.data(), bytes_to_read);
             if (!item.input) {
                 item.remaining = 0U;
-                return false;
+                return tl::unexpected {error_code::io_failure};
             }
             item.buffer_offset = 0U;
             item.buffer_size = static_cast<std::size_t>(bytes_to_read);
@@ -2023,9 +2025,8 @@ auto position_postings::merge_runs() -> result<void>
         read_little_endian(encoded, offset, item.current.ply);
         auto const metadata = game_metadata_table.find(item.current.game_key.value);
         if (item.current.game_key.value == 0U || metadata == game_metadata_table.end() || !metadata->second.is_set) {
-            item.input.setstate(std::ios::failbit);
             item.remaining = 0U;
-            return false;
+            return tl::unexpected {error_code::io_failure};
         }
         --item.remaining;
         return true;
@@ -2044,10 +2045,12 @@ auto position_postings::merge_runs() -> result<void>
     auto compare = [&cursors](std::size_t left, std::size_t right) -> bool { return cursors[right].current < cursors[left].current; };
     std::vector<std::size_t> heap;
     for (std::size_t index = 0; index < cursors.size(); ++index) {
-        if (advance(cursors[index])) {
+        auto const more = advance(cursors[index]);
+        if (!more) {
+            return tl::unexpected {more.error()};
+        }
+        if (*more) {
             heap.push_back(index);
-        } else if (!cursors[index].input.good() && !cursors[index].input.eof()) {
-            return tl::unexpected {error_code::io_failure};
         }
     }
     std::ranges::make_heap(heap, compare);
@@ -2093,11 +2096,13 @@ auto position_postings::merge_runs() -> result<void>
             previous = current;
             have_previous = true;
         }
-        if (advance(cursors[index])) {
+        auto const more = advance(cursors[index]);
+        if (!more) {
+            return tl::unexpected {more.error()};
+        }
+        if (*more) {
             heap.push_back(index);
             std::ranges::push_heap(heap, compare);
-        } else if (!cursors[index].input.good() && !cursors[index].input.eof()) {
-            return tl::unexpected {error_code::io_failure};
         }
     }
     if (!flush_group() || !out.close_postings()) {

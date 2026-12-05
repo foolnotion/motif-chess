@@ -577,8 +577,9 @@ auto import_pipeline::run_from(std::filesystem::path const& pgn_path,
 
     std::vector<pipeline_slot> slots(config.num_lines);
     // Games stage 0 may read per pipeline round; unbounded unless indexed ingest
-    // appends between rounds.
-    auto const round_limit = indexed_mode ? config.batch_size : std::numeric_limits<std::size_t>::max();
+    // appends between rounds. A zero batch_size still reads one game per round, as
+    // the raw path commits one game per batch, so every round makes progress.
+    auto const round_limit = indexed_mode ? std::max<std::size_t>(config.batch_size, 1) : std::numeric_limits<std::size_t>::max();
     std::size_t round_reads = 0;
 
     auto stage0 = [&](tf::Pipeflow& pflow) -> void

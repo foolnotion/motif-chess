@@ -14,6 +14,7 @@
 #include "motif/db/position_postings.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chesslib/board/board.hpp>
 #include <chesslib/board/move_codec.hpp>
 #include <chesslib/util/san.hpp>
@@ -250,6 +251,33 @@ TEST_CASE("position_postings preserves exact repeated occurrences across externa
     CHECK_FALSE(missing_summary->has_value());
     REQUIRE(reopened.occurrences(motif::db::zobrist_hash {0x9999}).has_value());
     CHECK(reopened.occurrences(motif::db::zobrist_hash {0x9999})->empty());
+}
+
+TEST_CASE("position_postings finalize fails when a spill run is truncated between append and finalize", "[motif-db][position_postings]")
+{
+    // A run is an 8-byte record count followed by 14-byte records; cut it on a record boundary (the silent case),
+    // mid-record, and down to the bare count.
+    constexpr auto header_bytes = std::uintmax_t {8};
+    constexpr auto record_bytes = std::uintmax_t {14};
+    auto const kept_bytes = GENERATE(std::uintmax_t {22}, std::uintmax_t {27}, std::uintmax_t {8});
+    temporary_file const file;
+    auto postings = motif::db::position_postings {file.path(), 2U};
+    auto const rows = std::vector<motif::db::position_row> {
+        row(0x1234, 1U, 0U),
+        row(0x1234, 2U, 0U),
+        row(0x5678, 3U, 1U),
+    };
+    REQUIRE(postings.append(rows).has_value());
+
+    // Threshold 2 spilled the first two rows during append; the third is still buffered.
+    auto const spill_path = std::filesystem::path {file.path().string() + ".spill0"};
+    REQUIRE(std::filesystem::file_size(spill_path) == header_bytes + (2U * record_bytes));
+    std::filesystem::resize_file(spill_path, kept_bytes);
+
+    auto const finalized = postings.finalize();
+    REQUIRE_FALSE(finalized.has_value());
+    CHECK(finalized.error() == motif::db::error_code::io_failure);
+    CHECK_FALSE(std::filesystem::exists(file.path()));
 }
 
 TEST_CASE("position_postings rejects queries before open", "[motif-db][position_postings]")
