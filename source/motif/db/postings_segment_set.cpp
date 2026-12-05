@@ -87,7 +87,7 @@ using summary_batch = std::vector<summary_item>;
 class summary_channel
 {
   public:
-    // Producer. False once the consumer has cancelled (the batch is then not taken).
+    // Producer. False once the consumer has canceled (the batch is then not taken).
     [[nodiscard]] auto push(summary_batch& batch) -> bool
     {
         auto lock = std::unique_lock {mutex_};
@@ -155,14 +155,14 @@ void produce_summaries(position_postings const& reader, summary_channel& channel
     try {
         auto batch = summary_batch {};
         batch.reserve(summary_batch_size);
-        auto cancelled = false;
+        auto canceled = false;
         auto const scanned = reader.for_each_summary(
             [&](zobrist_hash const hash, position_postings_summary const& summary) -> result<void>
             {
                 batch.push_back(summary_item {.hash = hash, .summary = summary});
                 if (batch.size() >= summary_batch_size) {
                     if (!channel.push(batch)) {
-                        cancelled = true;
+                        canceled = true;
                         return tl::unexpected {error_code::io_failure};
                     }
                     batch.clear();
@@ -170,10 +170,10 @@ void produce_summaries(position_postings const& reader, summary_channel& channel
                 }
                 return {};
             });
-        if (!cancelled && scanned && !batch.empty()) {
-            cancelled = !channel.push(batch);
+        if (!canceled && scanned && !batch.empty()) {
+            canceled = !channel.push(batch);
         }
-        channel.finish(cancelled || scanned ? std::nullopt : std::optional<error> {scanned.error()});
+        channel.finish(canceled || scanned ? std::nullopt : std::optional<error> {scanned.error()});
     } catch (...) {
         channel.finish(error {error_code::io_failure, "segment summary scan failed"});
     }
