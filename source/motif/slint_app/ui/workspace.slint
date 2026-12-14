@@ -32,7 +32,7 @@ export struct DockArea {
     tabs: [DockTab],
 }
 
-// The draggable gap between two neighbouring parts of the dock. vertical is
+// The draggable gap between two neighboring parts of the dock. vertical is
 // true when the gap is a vertical bar (the parts sit side by side). first-extent
 // is the size of the first part along the split, available-extent the size both
 // parts share, and minimum/maximum bound first-extent.
@@ -81,7 +81,7 @@ export struct DockHiddenPanel {
     title: string,
 }
 
-// Pointer and keyboard behaviour shared by every draggable dock item. A press
+// Pointer and keyboard behavior shared by every draggable dock item. A press
 // that moves past the threshold becomes a drag whose pointer position is
 // reported in window coordinates; a press released without moving, Enter and
 // Space activate the item. Escape abandons a drag in progress.
@@ -198,7 +198,7 @@ component DockDragHandle inherits FocusScope {
 
 // One draggable tab. The tab computes where a dragged panel would be inserted
 // relative to itself: the tab claims the pointer between the midpoints of its
-// neighbouring gaps, and the first and last tabs also claim the open space
+// neighboring gaps, and the first and last tabs also claim the open space
 // before and after the row, so exactly one tab claims any pointer position.
 component DockTabItem inherits Rectangle {
     in property <string> tab-id;
@@ -492,7 +492,7 @@ component DockAreaFrame inherits Rectangle {
 
 // A draggable boundary between two dock regions, sized to be easy to grab: the
 // host places it over the gap between the regions, and the bar drawn at its
-// centre fits inside that gap. value is the size of the region the splitter
+// center fits inside that gap. value is the size of the region the splitter
 // resizes; grow-sign is +1 when moving the pointer along the splitter's axis
 // (right or down) grows that region and -1 when it shrinks it. The splitter
 // proposes sizes already bounded to [minimum, maximum] and owns no size state.

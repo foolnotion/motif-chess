@@ -1,9 +1,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
-#include <compare>
 #include <iterator>
 #include <map>
 #include <optional>
@@ -191,8 +191,8 @@ constexpr auto panel_bit(dock_panel_id panel) noexcept -> std::uint32_t
 auto panel_mask(dock_node const& node) -> std::uint32_t
 {
     if (!node.is_split()) {
-        return std::ranges::fold_left(node.tabs, std::uint32_t {0}, [](std::uint32_t mask, dock_panel_id panel) -> std::uint32_t
-                                      { return mask | panel_bit(panel); });
+        return std::ranges::fold_left(
+            node.tabs, std::uint32_t {0}, [](std::uint32_t mask, dock_panel_id panel) -> std::uint32_t { return mask | panel_bit(panel); });
     }
     return panel_mask(node.children[0]) | panel_mask(node.children[1]);
 }
@@ -255,7 +255,7 @@ constexpr std::size_t legacy_right {2};
 constexpr std::size_t legacy_bottom {3};
 
 // Version 1 sized its columns at about a quarter of the width each, with the
-// centre taking the rest, and gave a lone bottom zone the lowest strip. The
+// center taking the rest, and gave a lone bottom zone the lowest strip. The
 // shares below reproduce that, so a migrated version 1 layout keeps the
 // arrangement the user saw.
 constexpr std::array<double, 3> legacy_column_weights {0.26, 0.48, 0.26};
@@ -278,7 +278,8 @@ auto build_row(std::vector<std::pair<double, dock_node>> items) -> std::optional
     auto weight_after = items.back().first;
     for (auto index = items.size() - 1; index-- > 0;) {
         auto const weight = items[index].first;
-        row = make_dock_split(dock_axis::horizontal, round_share(weight / (weight + weight_after)), std::move(items[index].second), std::move(row));
+        row = make_dock_split(
+            dock_axis::horizontal, round_share(weight / (weight + weight_after)), std::move(items[index].second), std::move(row));
         weight_after += weight;
     }
     return row;
@@ -292,9 +293,9 @@ auto area_from_zone(legacy_zone const& zone) -> dock_node
 auto layout_from_zones(legacy_zones const& zones) -> dock_layout
 {
     auto columns = std::vector<std::pair<double, dock_node>> {};
-    for (auto const [slot, zone_index] : {std::pair {std::size_t {0}, legacy_left},
-                                          std::pair {std::size_t {1}, legacy_center},
-                                          std::pair {std::size_t {2}, legacy_right}}) {
+    for (auto const [slot, zone_index] :
+         {std::pair {std::size_t {0}, legacy_left}, std::pair {std::size_t {1}, legacy_center}, std::pair {std::size_t {2}, legacy_right}})
+    {
         if (!zones[zone_index].tabs.empty()) {
             columns.emplace_back(legacy_column_weights[slot], area_from_zone(zones[zone_index]));
         }
@@ -387,14 +388,15 @@ auto make_restore_hint(dock_layout const& layout, dock_panel_id panel, dock_plac
     if (area->tabs.size() > 1) {
         auto hint = dock_restore_hint {};
         hint.index = at.index;
-        std::ranges::copy_if(area->tabs, std::back_inserter(hint.companions), [panel](dock_panel_id other) -> bool { return other != panel; });
+        std::ranges::copy_if(
+            area->tabs, std::back_inserter(hint.companions), [panel](dock_panel_id other) -> bool { return other != panel; });
         return hint;
     }
     if (at.area.empty()) {
         return std::nullopt;
     }
 
-    // The area goes away with its last panel: remember the neighbours that
+    // The area goes away with its last panel: remember the neighbors that
     // take its space and on which side it was.
     auto const parent_path = std::string_view {at.area}.substr(0, at.area.size() - 1);
     auto const* const parent = layout.node(parent_path);
@@ -416,8 +418,9 @@ auto smallest_node_containing(dock_node const& root, std::uint32_t mask) -> dock
     auto path = dock_path {};
     auto const* node = &root;
     while (node->is_split()) {
-        auto const next = std::ranges::find_if(std::views::iota(std::size_t {0}, std::size_t {2}),
-                                               [&](std::size_t child) -> bool { return (panel_mask(node->children[child]) & mask) == mask; });
+        auto const next =
+            std::ranges::find_if(std::views::iota(std::size_t {0}, std::size_t {2}),
+                                 [&](std::size_t child) -> bool { return (panel_mask(node->children[child]) & mask) == mask; });
         if (next == std::views::iota(std::size_t {0}, std::size_t {2}).end()) {
             break;
         }
@@ -511,7 +514,8 @@ auto measure(dock_node const& node) -> measured
             content.height = std::max(content.height, size.height);
         }
         return {.visible = true,
-                .min = {.width = content.width + (2.0F * dock_frame_inset), .height = content.height + dock_tab_strip_height + dock_frame_inset}};
+                .min = {.width = content.width + (2.0F * dock_frame_inset),
+                        .height = content.height + dock_tab_strip_height + dock_frame_inset}};
     }
 
     auto const first = measure(node.children[0]);
@@ -555,8 +559,7 @@ void arrange(dock_node const& node, dock_path& path, dock_rect const rect, dock_
                                         .width = std::max(0.0F, rect.width - (2.0F * dock_frame_inset)),
                                         .height = std::max(0.0F, rect.height - dock_tab_strip_height - dock_frame_inset)};
         view.panel_content[static_cast<std::size_t>(selected)] = content;
-        view.areas.push_back(
-            dock_area_view {.path = path, .rect = rect, .content = content, .tabs = node.tabs, .selected = selected});
+        view.areas.push_back(dock_area_view {.path = path, .rect = rect, .content = content, .tabs = node.tabs, .selected = selected});
         return;
     }
 
@@ -703,11 +706,10 @@ auto default_dock_layout() -> dock_layout
                                  make_dock_area({dock_panel_id::explorer}, dock_panel_id::explorer),
                                  make_dock_area({dock_panel_id::engine_analysis}, dock_panel_id::engine_analysis));
     auto layout = dock_layout {};
-    layout.root = make_dock_split(
-        dock_axis::vertical,
-        import_share,
-        make_dock_split(dock_axis::vertical, upper_share, std::move(upper), std::move(lower)),
-        make_dock_area({dock_panel_id::import_status}, dock_panel_id::import_status));
+    layout.root = make_dock_split(dock_axis::vertical,
+                                  import_share,
+                                  make_dock_split(dock_axis::vertical, upper_share, std::move(upper), std::move(lower)),
+                                  make_dock_area({dock_panel_id::import_status}, dock_panel_id::import_status));
     return layout;
 }
 
@@ -726,7 +728,10 @@ auto notation_below_dock_layout() -> dock_layout
     constexpr double notation_share {0.3};
     auto layout = default_dock_layout();
     auto const board = layout.find_panel(dock_panel_id::board);
-    if (board && place_panel(layout, dock_panel_id::notation, {.target = board->area, .edge = dock_edge::bottom, .index = 0, .share = notation_share})) {
+    if (board
+        && place_panel(
+            layout, dock_panel_id::notation, {.target = board->area, .edge = dock_edge::bottom, .index = 0, .share = notation_share}))
+    {
         return layout;
     }
     return default_dock_layout();
@@ -870,14 +875,16 @@ namespace
 
 auto find_splitter(dock_view const& view, std::string_view path) -> dock_splitter_view const*
 {
-    auto const found = std::ranges::find_if(view.splitters, [path](dock_splitter_view const& splitter) -> bool { return splitter.path == path; });
+    auto const found =
+        std::ranges::find_if(view.splitters, [path](dock_splitter_view const& splitter) -> bool { return splitter.path == path; });
     return found == view.splitters.end() ? nullptr : &*found;
 }
 
 // A split nested beside the one being resized (same direction) gives up or takes
 // space only on the side next to it: `absorbing` names the child there. The other
 // child keeps its extent, unless the absorbing one would drop below its minimum.
-void absorb_resize(dock_layout& layout, dock_view const& view, std::string const& path, dock_axis axis, float new_total, std::size_t absorbing)
+void absorb_resize(
+    dock_layout& layout, dock_view const& view, std::string const& path, dock_axis axis, float new_total, std::size_t absorbing)
 {
     auto* const node = layout.node(path);
     auto const* const splitter = find_splitter(view, path);
@@ -1313,7 +1320,8 @@ auto find_dock_drop(dock_layout const& layout, dock_view const& view, dock_panel
 
     // The tab strip: reorder or add a tab.
     if (y < rect.y + dock_tab_strip_height) {
-        auto drop = dock_drop {.target = area->path, .edge = std::nullopt, .index = node->tabs.size() - (holds_dragged ? 1U : 0U), .share = 0.5};
+        auto drop =
+            dock_drop {.target = area->path, .edge = std::nullopt, .index = node->tabs.size() - (holds_dragged ? 1U : 0U), .share = 0.5};
         return accept({.drop = std::move(drop), .highlight = rect, .over_tab_strip = true, .window_edge = false});
     }
 
@@ -1340,18 +1348,20 @@ auto find_dock_drop(dock_layout const& layout, dock_view const& view, dock_panel
     auto const body_height = std::max(1.0F, rect.y + rect.height - body_top);
     auto const band_x = std::min(rect.width * band_fraction, max_band);
     auto const band_y = std::min(body_height * band_fraction, max_band);
+
     struct candidate_edge
     {
         dock_edge edge;
         float closeness;  // 0 at the edge, 1 at the inner border of its band
     };
-    auto const closest = std::ranges::min(
-        std::array {candidate_edge {.edge = dock_edge::left, .closeness = (x - rect.x) / band_x},
-                    candidate_edge {.edge = dock_edge::right, .closeness = (rect.x + rect.width - x) / band_x},
-                    candidate_edge {.edge = dock_edge::top, .closeness = (y - body_top) / band_y},
-                    candidate_edge {.edge = dock_edge::bottom, .closeness = (rect.y + rect.height - y) / band_y}},
-        {},
-        &candidate_edge::closeness);
+
+    auto const closest =
+        std::ranges::min(std::array {candidate_edge {.edge = dock_edge::left, .closeness = (x - rect.x) / band_x},
+                                     candidate_edge {.edge = dock_edge::right, .closeness = (rect.x + rect.width - x) / band_x},
+                                     candidate_edge {.edge = dock_edge::top, .closeness = (y - body_top) / band_y},
+                                     candidate_edge {.edge = dock_edge::bottom, .closeness = (rect.y + rect.height - y) / band_y}},
+                         {},
+                         &candidate_edge::closeness);
 
     if (closest.closeness < 1.0F) {
         constexpr double split_share {0.5};

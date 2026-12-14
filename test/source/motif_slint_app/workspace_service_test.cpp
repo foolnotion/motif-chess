@@ -323,9 +323,7 @@ auto layout_with_left(std::string_view version, std::string_view left) -> std::s
 }
 
 constexpr std::string_view preserved_settings_json {
-    R"("database_directory":"/keep","recent_databases":[{"name":"Recent","path":"/recent/db"}],)"
-    R"("engine_paths":["/usr/bin/engine"],)"
-    R"("ui_preferences":{"board_theme":"dark","piece_set":"alt","prefetch_depth":9,"notation_layout":"below"})"};
+    R"("database_directory":"/keep","recent_databases":[{"name":"Recent","path":"/recent/db"}],)" R"("engine_paths":["/usr/bin/engine"],)" R"("ui_preferences":{"board_theme":"dark","piece_set":"alt","prefetch_depth":9,"notation_layout":"below"})"};
 
 // The non-layout settings every layout scenario must leave exactly as persisted.
 void require_preserved_settings(motif::slint_app::workspace_config const& config)
@@ -385,7 +383,8 @@ TEST_CASE("workspace_config: config without dock layout data uses the default", 
 {
     tmp_dir const tmp {"dock_layout_missing"};
     auto const config_path = tmp_config {tmp.path}.path;
-    write_file(config_path, R"({"database_directory":"/keep","ui_preferences":{"board_theme":"dark","piece_set":"alt","prefetch_depth":9}})");
+    write_file(config_path,
+               R"({"database_directory":"/keep","ui_preferences":{"board_theme":"dark","piece_set":"alt","prefetch_depth":9}})");
 
     auto const loaded = motif::slint_app::load_config(config_path);
     REQUIRE(loaded.has_value());
@@ -424,7 +423,8 @@ TEST_CASE("workspace_config: a saved version 1 layout migrates and is rewritten 
     auto const& layout = loaded->layout;
     REQUIRE(layout.node(layout.find_panel(motif::slint_app::dock_panel_id::explorer)->area)->tabs
             == std::vector {motif::slint_app::dock_panel_id::explorer, motif::slint_app::dock_panel_id::game_browser});
-    REQUIRE(layout.node(layout.find_panel(motif::slint_app::dock_panel_id::explorer)->area)->selected == motif::slint_app::dock_panel_id::explorer);
+    REQUIRE(layout.node(layout.find_panel(motif::slint_app::dock_panel_id::explorer)->area)->selected
+            == motif::slint_app::dock_panel_id::explorer);
     REQUIRE(layout.find_panel(motif::slint_app::dock_panel_id::board).has_value());
     REQUIRE(layout.find_panel(motif::slint_app::dock_panel_id::notation).has_value());
     REQUIRE(layout.find_panel(motif::slint_app::dock_panel_id::engine_analysis).has_value());
@@ -463,37 +463,39 @@ TEST_CASE("workspace_config: invalid persisted dock layout falls back to the def
     auto const config_path = tmp_config {tmp.path}.path;
     constexpr std::string_view good_left {R"({"tabs":["game_browser","explorer"],"selected":"game_browser"})"};
 
-    auto const layout_json = GENERATE_COPY(as<std::string> {},
-                                           // Unknown panel ID.
-                                           layout_with_left("1", R"({"tabs":["game_browser","terminal"],"selected":"game_browser"})"),
-                                           // Duplicate placement within and across zones.
-                                           layout_with_left("1", R"({"tabs":["game_browser","game_browser"],"selected":"game_browser"})"),
-                                           layout_with_left("1", R"({"tabs":["board","explorer"],"selected":"board"})"),
-                                           // Invalid selected tab.
-                                           layout_with_left("1", R"({"tabs":["game_browser","explorer"],"selected":"notation"})"),
-                                           layout_with_left("1", R"({"tabs":["game_browser","explorer"]})"),
-                                           layout_with_left("1", R"({"tabs":[],"selected":"game_browser"})"),
-                                           // Unknown zone.
-                                           std::string {R"({"schema_version":1,"zones":{"floating":{"tabs":[]}}})"},
-                                           // Duplicate zone key whose copies a plain map would silently merge.
-                                           std::string {R"({"schema_version":1,"zones":{"left":)"} + std::string {good_left}
-                                               + R"(,"left":)" + std::string {good_left} + "," + std::string {valid_layout_tail}
-                                               + "}}",
-                                           // Incompatible schema versions, and version 2 data in the version 1 shape.
-                                           layout_with_left("2", good_left),
-                                           layout_with_left("3", good_left),
-                                           layout_with_left("0", good_left),
-                                           // Version 2 data that is not a valid tree.
-                                           std::string {R"({"schema_version":2,"root":{"axis":"horizontal","ratio":2,"children":[{"tabs":["board"],"selected":"board"},{"tabs":["notation"],"selected":"notation"}]}})"},
-                                           std::string {R"({"schema_version":2,"root":{"axis":"horizontal","ratio":0.5,"children":[{"tabs":["board"],"selected":"board"},{"tabs":[]}]}})"},
-                                           std::string {R"({"schema_version":2,"root":{"tabs":["board","board"],"selected":"board"}})"},
-                                           // Malformed or wrongly shaped layout data.
-                                           std::string {R"("garbage")"},
-                                           std::string {"5"},
-                                           std::string {"[]"},
-                                           std::string {"null"},
-                                           std::string {"{}"},
-                                           std::string {R"({"schema_version":"one","zones":[]})"});
+    auto const layout_json = GENERATE_COPY(
+        as<std::string> {},
+        // Unknown panel ID.
+        layout_with_left("1", R"({"tabs":["game_browser","terminal"],"selected":"game_browser"})"),
+        // Duplicate placement within and across zones.
+        layout_with_left("1", R"({"tabs":["game_browser","game_browser"],"selected":"game_browser"})"),
+        layout_with_left("1", R"({"tabs":["board","explorer"],"selected":"board"})"),
+        // Invalid selected tab.
+        layout_with_left("1", R"({"tabs":["game_browser","explorer"],"selected":"notation"})"),
+        layout_with_left("1", R"({"tabs":["game_browser","explorer"]})"),
+        layout_with_left("1", R"({"tabs":[],"selected":"game_browser"})"),
+        // Unknown zone.
+        std::string {R"({"schema_version":1,"zones":{"floating":{"tabs":[]}}})"},
+        // Duplicate zone key whose copies a plain map would silently merge.
+        std::string {R"({"schema_version":1,"zones":{"left":)"} + std::string {good_left} + R"(,"left":)" + std::string {good_left} + ","
+            + std::string {valid_layout_tail} + "}}",
+        // Incompatible schema versions, and version 2 data in the version 1 shape.
+        layout_with_left("2", good_left),
+        layout_with_left("3", good_left),
+        layout_with_left("0", good_left),
+        // Version 2 data that is not a valid tree.
+        std::string {
+            R"({"schema_version":2,"root":{"axis":"horizontal","ratio":2,"children":[{"tabs":["board"],"selected":"board"},{"tabs":["notation"],"selected":"notation"}]}})"},
+        std::string {
+            R"({"schema_version":2,"root":{"axis":"horizontal","ratio":0.5,"children":[{"tabs":["board"],"selected":"board"},{"tabs":[]}]}})"},
+        std::string {R"({"schema_version":2,"root":{"tabs":["board","board"],"selected":"board"}})"},
+        // Malformed or wrongly shaped layout data.
+        std::string {R"("garbage")"},
+        std::string {"5"},
+        std::string {"[]"},
+        std::string {"null"},
+        std::string {"{}"},
+        std::string {R"({"schema_version":"one","zones":[]})"});
     INFO("dock_layout: " << layout_json);
     write_file(config_path, config_with_layout(layout_json));
 
@@ -507,10 +509,10 @@ TEST_CASE("workspace_config: a valid persisted layout JSON is accepted as writte
 {
     tmp_dir const tmp {"dock_layout_valid_json"};
     auto const config_path = tmp_config {tmp.path}.path;
-    write_file(config_path,
-               config_with_layout(
-                   R"({"schema_version":2,"root":{"axis":"vertical","ratio":0.25,"children":[{"tabs":["explorer","game_browser"],"selected":"explorer"},)"
-                   R"({"axis":"horizontal","ratio":0.5,"children":[{"tabs":["board"],"selected":"board"},{"tabs":["notation"],"selected":"notation"}]}]}})"));
+    write_file(
+        config_path,
+        config_with_layout(
+            R"({"schema_version":2,"root":{"axis":"vertical","ratio":0.25,"children":[{"tabs":["explorer","game_browser"],"selected":"explorer"},)" R"({"axis":"horizontal","ratio":0.5,"children":[{"tabs":["board"],"selected":"board"},{"tabs":["notation"],"selected":"notation"}]}]}})"));
 
     auto const loaded = motif::slint_app::load_config(config_path);
     REQUIRE(loaded.has_value());
@@ -524,14 +526,16 @@ TEST_CASE("workspace_config: a valid persisted layout JSON is accepted as writte
     REQUIRE(layout.find_panel(motif::slint_app::dock_panel_id::notation)->area == "11");
 }
 
-TEST_CASE("workspace_config: a saved layout that is still the previous default moves to the current default", "[motif-slint-app][dock-layout]")
+TEST_CASE("workspace_config: a saved layout that is still the previous default moves to the current default",
+          "[motif-slint-app][dock-layout]")
 {
     tmp_dir const tmp {"dock_layout_previous_default"};
     auto const config_path = tmp_config {tmp.path}.path;
 
     SECTION("saved in the current form")
     {
-        write_file(config_path, config_with_layout(*motif::slint_app::serialize_dock_layout(motif::slint_app::previous_default_dock_layout())));
+        write_file(config_path,
+                   config_with_layout(*motif::slint_app::serialize_dock_layout(motif::slint_app::previous_default_dock_layout())));
         auto const loaded = motif::slint_app::load_config(config_path);
         REQUIRE(loaded.has_value());
         REQUIRE(loaded->layout == motif::slint_app::default_dock_layout());
@@ -540,11 +544,10 @@ TEST_CASE("workspace_config: a saved layout that is still the previous default m
 
     SECTION("saved as the version 1 default zones")
     {
-        write_file(config_path,
-                   config_with_layout(
-                       R"({"schema_version":1,"zones":{"left":{"tabs":["game_browser"],"selected":"game_browser"},)"
-                       R"("center":{"tabs":["board"],"selected":"board"},"right":{"tabs":["notation","explorer"],"selected":"notation"},)"
-                       R"("bottom":{"tabs":["import_status"],"selected":"import_status"}}})"));
+        write_file(
+            config_path,
+            config_with_layout(
+                R"({"schema_version":1,"zones":{"left":{"tabs":["game_browser"],"selected":"game_browser"},)" R"("center":{"tabs":["board"],"selected":"board"},"right":{"tabs":["notation","explorer"],"selected":"notation"},)" R"("bottom":{"tabs":["import_status"],"selected":"import_status"}}})"));
         auto const loaded = motif::slint_app::load_config(config_path);
         REQUIRE(loaded.has_value());
         REQUIRE(loaded->layout == motif::slint_app::default_dock_layout());
@@ -701,7 +704,8 @@ TEST_CASE("workspace_service: set_layout rejects an invalid layout and changes n
     REQUIRE(read_file(config_path) == saved_contents);
 }
 
-TEST_CASE("workspace_service: set_layout failing to persist reports the error but keeps the layout in memory", "[motif-slint-app][dock-layout]")
+TEST_CASE("workspace_service: set_layout failing to persist reports the error but keeps the layout in memory",
+          "[motif-slint-app][dock-layout]")
 {
     tmp_dir const tmp {"service_layout_persist_failure"};
     auto const config_path = tmp_config {tmp.path}.path;
@@ -745,7 +749,8 @@ TEST_CASE("workspace_service: set_layout failing to persist reports the error bu
     }
 }
 
-TEST_CASE("workspace_service: a malformed config file survives layout and preference changes byte for byte", "[motif-slint-app][dock-layout]")
+TEST_CASE("workspace_service: a malformed config file survives layout and preference changes byte for byte",
+          "[motif-slint-app][dock-layout]")
 {
     tmp_dir const tmp {"malformed_protected"};
     auto const config_path = tmp_config {tmp.path}.path;
@@ -833,7 +838,8 @@ TEST_CASE("workspace_service: previewing a layout adopts it without writing unti
     REQUIRE(service.layout() == resized);
 }
 
-TEST_CASE("workspace_service: previewing works while the config file is protected, saving does not touch it", "[motif-slint-app][dock-layout]")
+TEST_CASE("workspace_service: previewing works while the config file is protected, saving does not touch it",
+          "[motif-slint-app][dock-layout]")
 {
     tmp_dir const tmp {"service_layout_preview_protected"};
     auto const config_path = tmp_config {tmp.path}.path;

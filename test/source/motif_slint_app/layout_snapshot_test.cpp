@@ -591,7 +591,7 @@ namespace
 
 using dock_events = docked_window;
 
-// Games and Explorer tabbed on the left, Board in the centre, Notation on the
+// Games and Explorer tabbed on the left, Board in the center, Notation on the
 // right and Import below; Engine-free, nothing hidden. The drag tests below
 // read pixel positions from this arrangement.
 auto tabbed_dock_layout() -> motif::slint_app::dock_layout
@@ -611,7 +611,8 @@ auto with_engine_behind_import(motif::slint_app::dock_layout layout) -> motif::s
 {
     using motif::slint_app::dock_panel_id;
     auto const import_area = layout.find_panel(dock_panel_id::import_status)->area;
-    REQUIRE(motif::slint_app::place_panel(layout, dock_panel_id::engine_analysis, {.target = import_area, .edge = std::nullopt, .index = 1, .share = 0.5})
+    REQUIRE(motif::slint_app::place_panel(
+                layout, dock_panel_id::engine_analysis, {.target = import_area, .edge = std::nullopt, .index = 1, .share = 0.5})
                 .has_value());
     REQUIRE(motif::slint_app::select_panel(layout, dock_panel_id::import_status).has_value());
     return layout;
@@ -653,7 +654,10 @@ class pointer_driver
         slint::platform::update_timers_and_animations();
     }
 
-    static auto at(float const x, float const y) -> slint::LogicalPosition { return slint::LogicalPosition {slint::Point<float> {.x = x, .y = y}}; }
+    static auto at(float const x, float const y) -> slint::LogicalPosition
+    {
+        return slint::LogicalPosition {slint::Point<float> {.x = x, .y = y}};
+    }
 
     void press(float const x, float const y) const
     {
@@ -769,7 +773,11 @@ struct dock_fixture
             auto const area = *areas->row_data(row);
             for (auto tab = std::size_t {0}; tab < area.tabs->row_count(); ++tab) {
                 if (std::string_view {area.tabs->row_data(tab)->id} == panel) {
-                    return {.x = stage_x + area.x, .y = stage_y + area.y, .width = area.width, .height = area.height, .path = std::string {area.path}};
+                    return {.x = stage_x + area.x,
+                            .y = stage_y + area.y,
+                            .width = area.width,
+                            .height = area.height,
+                            .path = std::string {area.path}};
                 }
             }
         }
@@ -861,7 +869,7 @@ TEST_CASE("dock drag: the dock fills the stage with the published arrangement", 
     CHECK_FALSE(fixture.window->get_dock_panel_frames()->row_data(3)->shown);
 }
 
-TEST_CASE("dock drag: dragging a tab across a neighbour reorders within its area", "[motif-slint-app][layout][dock-drag]")
+TEST_CASE("dock drag: dragging a tab across a neighbor reorders within its area", "[motif-slint-app][layout][dock-drag]")
 {
     auto fixture = dock_fixture {};
 
@@ -980,7 +988,8 @@ TEST_CASE("dock drag: dropping outside every area changes nothing, and a tab's h
                                std::pair {1120.0F, menu_bar_y},
                                std::pair {500.0F, menu_bar_y},
                                std::pair {1200.0F, header_y},
-                               std::pair {900.0F, header_y}}) {
+                               std::pair {900.0F, header_y}})
+    {
         fixture.driver.drag(notation_x, tab_y, x, y);
         CHECK(fixture.layout() == original);
     }
@@ -1185,7 +1194,7 @@ TEST_CASE("dock drag: a release completes at the target the last move showed", "
     CHECK(fixture.tabs_of(dock_panel_id::game_browser) == std::vector {dock_panel_id::explorer, dock_panel_id::game_browser});
 }
 
-TEST_CASE("dock drag: a cancelled pointer gesture abandons the drag", "[motif-slint-app][layout][dock-drag]")
+TEST_CASE("dock drag: a canceled pointer gesture abandons the drag", "[motif-slint-app][layout][dock-drag]")
 {
     auto fixture = dock_fixture {};
     auto const original = fixture.layout();
@@ -1276,7 +1285,7 @@ TEST_CASE("dock drag: keyboard focus follows a panel when Control and arrow keys
     CHECK(fixture.tabs_of(dock_panel_id::game_browser) == std::vector {dock_panel_id::game_browser, dock_panel_id::explorer});
 }
 
-TEST_CASE("dock resize: dragging a splitter resizes its neighbours and keeps the rest", "[motif-slint-app][layout][dock-drag]")
+TEST_CASE("dock resize: dragging a splitter resizes its neighbors and keeps the rest", "[motif-slint-app][layout][dock-drag]")
 {
     auto fixture = dock_fixture {};
     auto const games_before = fixture.area_of("game_browser");
@@ -1415,7 +1424,10 @@ struct browser_fixture
         activations = 0;
     }
 
-    [[nodiscard]] auto row_y(int const row) const -> float { return first_row_y - 2.0F + (browser_row_height * static_cast<float>(row)) + 17.0F; }
+    [[nodiscard]] auto row_y(int const row) const -> float
+    {
+        return first_row_y - 2.0F + (browser_row_height * static_cast<float>(row)) + 17.0F;
+    }
 
     void click(int const row) const
     {
@@ -1434,7 +1446,8 @@ struct browser_fixture
 }  // namespace
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-TEST_CASE("game browser: a double click opens the row even though selecting it rebuilds the list", "[motif-slint-app][layout][game-browser]")
+TEST_CASE("game browser: a double click opens the row even though selecting it rebuilds the list",
+          "[motif-slint-app][layout][game-browser]")
 {
     auto fixture = browser_fixture {};
 

@@ -138,8 +138,8 @@ auto validate_params(analysis_params const& params) -> result<void>
     if (params.multipv < 1) {
         return tl::unexpected {error_code::invalid_analysis_params};
     }
-    auto const limits = static_cast<int>(params.depth.has_value()) + static_cast<int>(params.movetime_ms.has_value())
-        + static_cast<int>(params.infinite);
+    auto const limits =
+        static_cast<int>(params.depth.has_value()) + static_cast<int>(params.movetime_ms.has_value()) + static_cast<int>(params.infinite);
     if (limits != 1) {
         return tl::unexpected {error_code::invalid_analysis_params};
     }

@@ -1,5 +1,3 @@
-#include "motif/slint_app/engine_presenter.hpp"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +8,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "motif/slint_app/engine_presenter.hpp"
 
 #include <fmt/format.h>
 
@@ -203,17 +203,20 @@ void engine_presenter::set_engines(std::vector<std::string> const& paths)
     state_.engine_names.clear();
     for (auto const& path : engine_paths_) {
         auto name = engine_display_name(path);
-        auto const clashes = std::ranges::count_if(engine_paths_, [&name](std::string const& other) -> bool { return engine_display_name(other) == name; });
+        auto const clashes =
+            std::ranges::count_if(engine_paths_, [&name](std::string const& other) -> bool { return engine_display_name(other) == name; });
         state_.engine_names.push_back(clashes > 1 ? path : std::move(name));
     }
     auto const found = std::ranges::find(engine_paths_, previous);
-    state_.selected_engine = engine_paths_.empty() ? -1 : (found == engine_paths_.end() ? 0 : static_cast<int>(found - engine_paths_.begin()));
+    state_.selected_engine =
+        engine_paths_.empty() ? -1 : (found == engine_paths_.end() ? 0 : static_cast<int>(found - engine_paths_.begin()));
     auto const engine = state_.selected_engine < 0 ? std::string {} : engine_paths_[static_cast<std::size_t>(state_.selected_engine)];
     if (engine != wanted_.engine) {
         wanted_.engine = engine;
         wanted_.analyzing = wanted_.analyzing && !engine.empty();
         state_.analyzing = wanted_.analyzing;
-        state_.status = engine.empty() ? "No engine configured. Add a UCI engine to analyze." : (wanted_.analyzing ? "Starting…" : "Stopped");
+        state_.status =
+            engine.empty() ? "No engine configured. Add a UCI engine to analyze." : (wanted_.analyzing ? "Starting…" : "Stopped");
         invalidate_locked();
     }
     notify(lock);
@@ -383,8 +386,12 @@ void engine_presenter::run()
             active_id.clear();
         }
         if (want.analyzing) {
-            auto started = manager_.start_analysis(motif::engine::analysis_params {
-                .fen = want.fen, .engine = want.engine, .multipv = want.multipv, .depth = std::nullopt, .movetime_ms = std::nullopt, .infinite = true});
+            auto started = manager_.start_analysis(motif::engine::analysis_params {.fen = want.fen,
+                                                                                   .engine = want.engine,
+                                                                                   .multipv = want.multipv,
+                                                                                   .depth = std::nullopt,
+                                                                                   .movetime_ms = std::nullopt,
+                                                                                   .infinite = true});
             if (!started) {
                 publish_status(token, "Stopped", describe_start_failure(started.error(), want.engine), false);
             } else {

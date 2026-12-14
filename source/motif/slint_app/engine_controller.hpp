@@ -25,7 +25,6 @@
 
 #include "motif/slint_app/engine_presenter.hpp"
 #include "motif/slint_app/workspace_service.hpp"
-
 #include "workspace.h"
 
 namespace motif::slint_app
@@ -149,7 +148,8 @@ class engine_controller
         return true;
 #else
         auto const perms = std::filesystem::status(path, ec).permissions();
-        constexpr auto any_exec = std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec;
+        constexpr auto any_exec =
+            std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec;
         return (perms & any_exec) != std::filesystem::perms::none;
 #endif
     }

@@ -85,9 +85,8 @@ auto edge_drop(dock_path target, dock_edge edge, double share = 0.5) -> dock_dro
 
 auto area_of(dock_view const& view, dock_panel_id panel) -> dock_area_view const&
 {
-    auto const found = std::ranges::find_if(view.areas,
-                                            [&](dock_area_view const& area) -> bool
-                                            { return std::ranges::find(area.tabs, panel) != area.tabs.end(); });
+    auto const found = std::ranges::find_if(
+        view.areas, [&](dock_area_view const& area) -> bool { return std::ranges::find(area.tabs, panel) != area.tabs.end(); });
     REQUIRE(found != view.areas.end());
     return *found;
 }
@@ -140,7 +139,8 @@ auto legacy_layout() -> dock_layout
 
 }  // namespace
 
-TEST_CASE("dock_layout: default puts the board above-left, notation and games above-right, explorer and engine below", "[motif-slint-app][dock-layout]")
+TEST_CASE("dock_layout: default puts the board above-left, notation and games above-right, explorer and engine below",
+          "[motif-slint-app][dock-layout]")
 {
     auto const layout = motif::slint_app::default_dock_layout();
 
@@ -165,7 +165,8 @@ TEST_CASE("dock_layout: default puts the board above-left, notation and games ab
     REQUIRE(motif::slint_app::default_dock_layout() == layout);
 }
 
-TEST_CASE("dock_layout: the previous default is the version 1 default arrangement without engine analysis", "[motif-slint-app][dock-layout]")
+TEST_CASE("dock_layout: the previous default is the version 1 default arrangement without engine analysis",
+          "[motif-slint-app][dock-layout]")
 {
     auto const previous = motif::slint_app::previous_default_dock_layout();
     REQUIRE(validate(previous).has_value());
@@ -267,7 +268,9 @@ TEST_CASE("dock_layout: validate rejects each invariant failure", "[motif-slint-
 
     SECTION("split shares")
     {
-        for (auto const share : {0.0, 0.04, 0.96, 1.0, -1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        for (auto const share :
+             {0.0, 0.04, 0.96, 1.0, -1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
+        {
             auto layout = two_panel_layout(dock_axis::horizontal, share);
             expect_invalid(layout, dock_error::invalid_ratio);
         }
@@ -459,7 +462,8 @@ TEST_CASE("dock_layout: rejected placements change nothing", "[motif-slint-app][
     expect_rejected(dock_panel_id::board, tab_drop("1", 2), dock_error::invalid_index);
     expect_rejected(dock_panel_id::board, edge_drop("1", dock_edge::left, 0.0), dock_error::invalid_ratio);
     expect_rejected(dock_panel_id::board, edge_drop("1", dock_edge::left, 1.0), dock_error::invalid_ratio);
-    expect_rejected(dock_panel_id::board, edge_drop("1", dock_edge::left, std::numeric_limits<double>::quiet_NaN()), dock_error::invalid_ratio);
+    expect_rejected(
+        dock_panel_id::board, edge_drop("1", dock_edge::left, std::numeric_limits<double>::quiet_NaN()), dock_error::invalid_ratio);
     expect_rejected(dock_panel_id::board, edge_drop("1", static_cast<dock_edge>(9)), dock_error::invalid_target);
 }
 
@@ -539,13 +543,14 @@ TEST_CASE("dock_layout: restoring a panel whose area vanished puts it back on th
     }
 }
 
-TEST_CASE("dock_layout: restoring falls back to the panel's usual place when its neighbours are gone", "[motif-slint-app][dock-layout]")
+TEST_CASE("dock_layout: restoring falls back to the panel's usual place when its neighbors are gone", "[motif-slint-app][dock-layout]")
 {
-    SECTION("every neighbour hidden: the panel fills the window")
+    SECTION("every neighbor hidden: the panel fills the window")
     {
         auto layout = legacy_layout();
         REQUIRE(hide_panel(layout, dock_panel_id::notation).has_value());
-        for (auto const panel : {dock_panel_id::explorer, dock_panel_id::board, dock_panel_id::game_browser, dock_panel_id::import_status}) {
+        for (auto const panel : {dock_panel_id::explorer, dock_panel_id::board, dock_panel_id::game_browser, dock_panel_id::import_status})
+        {
             REQUIRE(hide_panel(layout, panel).has_value());
         }
         REQUIRE(placed_count(layout) == 0);
@@ -580,7 +585,7 @@ TEST_CASE("dock_layout: restoring falls back to the panel's usual place when its
         REQUIRE(restore_panel(*reloaded, dock_panel_id::game_browser).error() == dock_error::panel_already_placed);
     }
 
-    SECTION("hiding the neighbours too only loses their own memory")
+    SECTION("hiding the neighbors too only loses their own memory")
     {
         auto layout = legacy_layout();
         REQUIRE(hide_panel(layout, dock_panel_id::explorer).has_value());
@@ -592,7 +597,8 @@ TEST_CASE("dock_layout: restoring falls back to the panel's usual place when its
     }
 }
 
-TEST_CASE("dock_layout: restoring rejects unknown and already placed panels, and placing forgets the memory", "[motif-slint-app][dock-layout]")
+TEST_CASE("dock_layout: restoring rejects unknown and already placed panels, and placing forgets the memory",
+          "[motif-slint-app][dock-layout]")
 {
     auto layout = legacy_layout();
     REQUIRE(restore_panel(layout, bad_panel).error() == dock_error::unknown_panel);
@@ -653,8 +659,7 @@ TEST_CASE("dock_layout: tab slots become raw positions", "[motif-slint-app][dock
 
     // Every tab is a slot, including the engine's.
     REQUIRE(place_panel(layout, dock_panel_id::engine_analysis, tab_drop("011", 1)).has_value());
-    REQUIRE(layout.node("011")->tabs
-            == std::vector {dock_panel_id::notation, dock_panel_id::engine_analysis, dock_panel_id::explorer});
+    REQUIRE(layout.node("011")->tabs == std::vector {dock_panel_id::notation, dock_panel_id::engine_analysis, dock_panel_id::explorer});
     CHECK(motif::slint_app::dock_tab_drop(layout, dock_panel_id::board, "011", 1).index == 1);
     CHECK(motif::slint_app::dock_tab_drop(layout, dock_panel_id::board, "011", 2).index == 2);
     CHECK(motif::slint_app::dock_tab_drop(layout, dock_panel_id::board, "011", 3).index == 3);
@@ -663,7 +668,8 @@ TEST_CASE("dock_layout: tab slots become raw positions", "[motif-slint-app][dock
     // Whatever the slot, the result is a drop the layout accepts.
     for (auto slot = std::size_t {0}; slot < 5; ++slot) {
         auto trial = layout;
-        REQUIRE(place_panel(trial, dock_panel_id::board, motif::slint_app::dock_tab_drop(layout, dock_panel_id::board, "011", slot)).has_value());
+        REQUIRE(place_panel(trial, dock_panel_id::board, motif::slint_app::dock_tab_drop(layout, dock_panel_id::board, "011", slot))
+                    .has_value());
     }
     // An area that does not exist stays a bad target rather than a crash.
     REQUIRE(place_panel(layout, dock_panel_id::board, motif::slint_app::dock_tab_drop(layout, dock_panel_id::board, "9", 0)).error()
@@ -723,17 +729,18 @@ TEST_CASE("dock_layout: a version 1 layout migrates to the same arrangement", "[
         REQUIRE(parsed->root.children[1].tabs == std::vector {dock_panel_id::board});
     }
 
-    SECTION("left and right without a centre share the width evenly")
+    SECTION("left and right without a center share the width evenly")
     {
-        auto const parsed =
-            motif::slint_app::parse_dock_layout(v1_json(left_json, empty_zone_json, R"({"tabs":["notation"],"selected":"notation"})", empty_zone_json));
+        auto const parsed = motif::slint_app::parse_dock_layout(
+            v1_json(left_json, empty_zone_json, R"({"tabs":["notation"],"selected":"notation"})", empty_zone_json));
         REQUIRE(parsed.has_value());
         REQUIRE(parsed->root.ratio == Approx(0.5));
     }
 
     SECTION("a bottom zone alone is the whole layout; no zones is an empty layout")
     {
-        auto const only_bottom = motif::slint_app::parse_dock_layout(v1_json(empty_zone_json, empty_zone_json, empty_zone_json, bottom_json));
+        auto const only_bottom =
+            motif::slint_app::parse_dock_layout(v1_json(empty_zone_json, empty_zone_json, empty_zone_json, bottom_json));
         REQUIRE(only_bottom.has_value());
         REQUIRE_FALSE(only_bottom->root.is_split());
         REQUIRE(only_bottom->root.tabs == std::vector {dock_panel_id::import_status});
@@ -767,14 +774,17 @@ TEST_CASE("dock_layout: invalid version 1 layouts are rejected whole", "[motif-s
     expect_error(v1_json(left_json, center_json, right_json, bottom_json, 0), dock_error::unsupported_schema_version);
     expect_error(R"({"zones":{}})", dock_error::unsupported_schema_version);
     expect_error(R"({"schema_version":1,"zones":{"left":{"tabs":[]}}})", dock_error::missing_zone);
-    expect_error(R"({"schema_version":1,"zones":{"left":{"tabs":[]},"left":{"tabs":[]},"center":{"tabs":[]},"right":{"tabs":[]},"bottom":{"tabs":[]}}})",
-                 dock_error::duplicate_zone);
-    expect_error(R"({"schema_version":1,"zones":{"top":{"tabs":[]},"left":{"tabs":[]},"center":{"tabs":[]},"right":{"tabs":[]},"bottom":{"tabs":[]}}})",
-                 dock_error::unknown_zone);
+    expect_error(
+        R"({"schema_version":1,"zones":{"left":{"tabs":[]},"left":{"tabs":[]},"center":{"tabs":[]},"right":{"tabs":[]},"bottom":{"tabs":[]}}})",
+        dock_error::duplicate_zone);
+    expect_error(
+        R"({"schema_version":1,"zones":{"top":{"tabs":[]},"left":{"tabs":[]},"center":{"tabs":[]},"right":{"tabs":[]},"bottom":{"tabs":[]}}})",
+        dock_error::unknown_zone);
     expect_error(v1_json(R"({"tabs":["nope"],"selected":"nope"})"), dock_error::unknown_panel);
     expect_error(v1_json(R"({"tabs":["board"],"selected":"nope"})"), dock_error::invalid_selection);
     expect_error(v1_json(left_json, center_json, right_json, R"({"tabs":["board"],"selected":"board"})"), dock_error::duplicate_panel);
-    expect_error(v1_json(left_json, center_json, right_json, R"({"tabs":["import_status"],"selected":"notation"})"), dock_error::invalid_selection);
+    expect_error(v1_json(left_json, center_json, right_json, R"({"tabs":["import_status"],"selected":"notation"})"),
+                 dock_error::invalid_selection);
     expect_error(v1_json(left_json, center_json, right_json, R"({"tabs":["import_status"]})"), dock_error::invalid_selection);
     expect_error(v1_json(left_json, center_json, right_json, R"({"tabs":[],"selected":"board"})"), dock_error::invalid_selection);
 }
@@ -792,7 +802,8 @@ TEST_CASE("dock_layout: invalid or hostile version 2 layouts are rejected whole"
     { return R"({"tabs":[")" + std::string {panel} + R"("],"selected":")" + std::string {panel} + R"("})"; };
     auto const split = [](std::string_view axis, std::string_view ratio, std::string const& first, std::string const& second) -> std::string
     {
-        return R"({"axis":")" + std::string {axis} + R"(","ratio":)" + std::string {ratio} + R"(,"children":[)" + first + "," + second + "]}";
+        return R"({"axis":")" + std::string {axis} + R"(","ratio":)" + std::string {ratio} + R"(,"children":[)" + first + "," + second
+            + "]}";
     };
 
     REQUIRE(motif::slint_app::parse_dock_layout(v2_json(split("horizontal", "0.4", area("board"), area("notation")))).has_value());
@@ -807,9 +818,11 @@ TEST_CASE("dock_layout: invalid or hostile version 2 layouts are rejected whole"
     expect_error(v2_json(split("horizontal", "0.5", area("board"), R"({"tabs":[]})")), dock_error::invalid_structure);
     expect_error(v2_json(split("horizontal", "0.5", area("board"), area("nope"))), dock_error::unknown_panel);
     expect_error(v2_json(R"({"axis":"horizontal","ratio":0.5,"children":[)" + area("board") + "]}"), dock_error::invalid_structure);
-    expect_error(v2_json(R"({"axis":"horizontal","ratio":0.5,"children":[)" + area("board") + "," + area("notation") + "," + area("explorer") + "]}"),
+    expect_error(v2_json(R"({"axis":"horizontal","ratio":0.5,"children":[)" + area("board") + "," + area("notation") + ","
+                         + area("explorer") + "]}"),
                  dock_error::invalid_structure);
-    expect_error(v2_json(R"({"axis":"horizontal","children":[)" + area("board") + "," + area("notation") + "]}"), dock_error::invalid_structure);
+    expect_error(v2_json(R"({"axis":"horizontal","children":[)" + area("board") + "," + area("notation") + "]}"),
+                 dock_error::invalid_structure);
     expect_error(v2_json(R"({"tabs":["board"],"selected":"board","axis":"horizontal"})"), dock_error::invalid_structure);
     expect_error(v2_json(R"({"tabs":["board"],"selected":"notation"})"), dock_error::invalid_selection);
     expect_error(v2_json(R"({"tabs":["board"]})"), dock_error::invalid_selection);
@@ -836,7 +849,7 @@ TEST_CASE("dock_layout: invalid or hostile version 2 layouts are rejected whole"
 
 // ---- Geometry ---------------------------------------------------------------------
 
-TEST_CASE("dock_view: areas tile the stage with a gap between neighbours", "[motif-slint-app][dock-layout][dock-view]")
+TEST_CASE("dock_view: areas tile the stage with a gap between neighbors", "[motif-slint-app][dock-layout][dock-view]")
 {
     auto const layout = legacy_layout();
     auto const view = compute_dock_view(layout, wide_stage);
@@ -876,8 +889,7 @@ TEST_CASE("dock_view: areas tile the stage with a gap between neighbours", "[mot
     CHECK(content->x == Approx(notation.rect.x + motif::slint_app::dock_frame_inset));
     CHECK(content->y == Approx(notation.rect.y + motif::slint_app::dock_tab_strip_height));
     CHECK(content->width == Approx(notation.rect.width - (2.0F * motif::slint_app::dock_frame_inset)));
-    CHECK(content->height
-          == Approx(notation.rect.height - motif::slint_app::dock_tab_strip_height - motif::slint_app::dock_frame_inset));
+    CHECK(content->height == Approx(notation.rect.height - motif::slint_app::dock_tab_strip_height - motif::slint_app::dock_frame_inset));
     CHECK_FALSE(view.panel_content[static_cast<std::size_t>(dock_panel_id::explorer)].has_value());
     CHECK_FALSE(view.panel_content[static_cast<std::size_t>(dock_panel_id::engine_analysis)].has_value());
     CHECK(view.panel_content[static_cast<std::size_t>(dock_panel_id::board)].has_value());
@@ -907,7 +919,7 @@ TEST_CASE("dock_view: splitters report their handle and bounds", "[motif-slint-a
     CHECK(columns->handle.width == Approx(motif::slint_app::dock_gap));
 }
 
-TEST_CASE("dock_view: a stored share is honoured only as far as minimum sizes allow", "[motif-slint-app][dock-layout][dock-view]")
+TEST_CASE("dock_view: a stored share is honored only as far as minimum sizes allow", "[motif-slint-app][dock-layout][dock-view]")
 {
     constexpr float board_min {280.0F + 2.0F};
     constexpr float notation_min {220.0F + 2.0F};
@@ -957,7 +969,8 @@ TEST_CASE("dock_view: a stored share is honoured only as far as minimum sizes al
     }
 }
 
-TEST_CASE("dock_view: the minimum stage adds up the minimums of what is side by side or stacked", "[motif-slint-app][dock-layout][dock-view]")
+TEST_CASE("dock_view: the minimum stage adds up the minimums of what is side by side or stacked",
+          "[motif-slint-app][dock-layout][dock-view]")
 {
     auto const side_by_side = compute_dock_view(two_panel_layout(dock_axis::horizontal), wide_stage).min_stage;
     CHECK(side_by_side.width == Approx(282.0F + motif::slint_app::dock_gap + 222.0F));
@@ -973,7 +986,8 @@ TEST_CASE("dock_view: the minimum stage adds up the minimums of what is side by 
     CHECK(empty.min_stage.width == Approx(0.0F));
 }
 
-TEST_CASE("dock_view: the default arrangement fits the default window and gives every panel its minimum", "[motif-slint-app][dock-layout][dock-view]")
+TEST_CASE("dock_view: the default arrangement fits the default window and gives every panel its minimum",
+          "[motif-slint-app][dock-layout][dock-view]")
 {
     // The window's preferred 1440x860 less its padding and header.
     constexpr dock_size stage {.width = 1412.0F, .height = 746.0F};
@@ -1109,10 +1123,12 @@ TEST_CASE("dock_drop: near an area's edge splits it on that side", "[motif-slint
         float y;
         dock_edge edge;
     };
+
     for (auto const& at : {probe {.x = board.x + 12.0F, .y = mid_y, .edge = dock_edge::left},
                            probe {.x = board.x + board.width - 12.0F, .y = mid_y, .edge = dock_edge::right},
                            probe {.x = mid_x, .y = board.y + motif::slint_app::dock_tab_strip_height + 12.0F, .edge = dock_edge::top},
-                           probe {.x = mid_x, .y = board.y + board.height - 12.0F, .edge = dock_edge::bottom}}) {
+                           probe {.x = mid_x, .y = board.y + board.height - 12.0F, .edge = dock_edge::bottom}})
+    {
         // Notation is short enough to stack above or below Board in the default window.
         auto const target = fixture.find(dock_panel_id::notation, at.x, at.y);
         REQUIRE(target.has_value());
@@ -1132,7 +1148,8 @@ TEST_CASE("dock_drop: near an area's edge splits it on that side", "[motif-slint
     CHECK(left->highlight.height == Approx(board.height));
 }
 
-TEST_CASE("dock_drop: a panel's own area body is not a target unless it has other tabs to split from", "[motif-slint-app][dock-layout][dock-drop]")
+TEST_CASE("dock_drop: a panel's own area body is not a target unless it has other tabs to split from",
+          "[motif-slint-app][dock-layout][dock-drop]")
 {
     auto const fixture = drop_fixture {};
     auto const& games = fixture.area(dock_panel_id::game_browser);
@@ -1178,7 +1195,7 @@ TEST_CASE("dock_drop: outside the stage and between areas", "[motif-slint-app][d
     CHECK_FALSE(fixture.find(dock_panel_id::explorer, 300.0F, wide_stage.height).has_value());
     CHECK_FALSE(fixture.find(dock_panel_id::explorer, wide_stage.width + 5.0F, 300.0F).has_value());
 
-    // In the gap, the pointer belongs to the nearer neighbour.
+    // In the gap, the pointer belongs to the nearer neighbor.
     auto const& games = fixture.area(dock_panel_id::game_browser);
     auto const near_games = fixture.find(dock_panel_id::explorer, games.x + games.width + 2.0F, 300.0F);
     REQUIRE(near_games.has_value());
@@ -1187,7 +1204,8 @@ TEST_CASE("dock_drop: outside the stage and between areas", "[motif-slint-app][d
     REQUIRE(near_board.has_value());
     CHECK(near_board->drop.target == "010");
 
-    CHECK_FALSE(find_dock_drop(dock_layout {}, compute_dock_view(dock_layout {}, wide_stage), dock_panel_id::board, 100.0F, 100.0F).has_value());
+    CHECK_FALSE(
+        find_dock_drop(dock_layout {}, compute_dock_view(dock_layout {}, wide_stage), dock_panel_id::board, 100.0F, 100.0F).has_value());
 }
 
 TEST_CASE("dock_drop: a drop that would not fit the stage is not offered", "[motif-slint-app][dock-layout][dock-drop]")

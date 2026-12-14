@@ -46,7 +46,7 @@ constexpr std::size_t dock_panel_count {6};
 enum class dock_axis : std::uint8_t
 {
     horizontal,  // first child on the left, second on the right
-    vertical,    // first child on top, second below
+    vertical,  // first child on top, second below
 };
 
 enum class dock_edge : std::uint8_t
@@ -303,7 +303,7 @@ struct dock_view
     std::array<std::optional<dock_rect>, dock_panel_count> panel_content;
 };
 
-// Arranges the layout's areas in a stage of the given size. Shares are honoured
+// Arranges the layout's areas in a stage of the given size. Shares are honored
 // as far as each area's minimum size allows; areas that cannot all fit share
 // the stage in proportion to their minimums. Areas holding only panels without
 // a view take no space.

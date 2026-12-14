@@ -4,7 +4,7 @@ import { Palette } from "std-widgets.slint";
 // style supplies a saturated cyan accent that is too loud for data-dense
 // panels, so surfaces, text, selection and highlights come from here instead
 // of Palette. The scheme still follows the system (Palette.color-scheme):
-// cool grey surfaces with one muted steel-blue accent in both variants.
+// cool gray surfaces with one muted steel-blue accent in both variants.
 export global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
 
@@ -19,7 +19,7 @@ export global Theme {
     out property <color> foreground-muted: dark ? #8d96a0 : #5d6872;
 
     // Selection is a tinted surface, never a saturated fill, so selected rows
-    // keep the normal text colour and stay legible.
+    // keep the normal text color and stay legible.
     out property <color> selection-background: dark ? #2d3a49 : #d6e0eb;
     out property <color> selection-foreground: dark ? #e8ebee : #1b2530;
     out property <color> selection-border: dark ? #5f7f9f : #6f8eab;
@@ -34,7 +34,7 @@ export global Theme {
     out property <length> font-size-body: 13px;
     out property <length> font-size-caption: 11px;
 
-    // Board overlays, kept translucent so the square colour stays readable.
+    // Board overlays, kept translucent so the square color stays readable.
     out property <color> square-light: #ead9b8;
     out property <color> square-dark: #b08b68;
     out property <color> highlight-selected: #6f8fb066;

@@ -117,7 +117,7 @@ export component GameBrowser inherits Rectangle {
     property <length> table-width: white-width + black-width + result-width + event-width + date-width + eco-width;
     property <length> row-height: 34px;
 
-    // A double click is recognised here, on the browser, rather than by the
+    // A double click is recognized here, on the browser, rather than by the
     // row's TouchArea. Selecting a row makes the host publish a fresh row
     // model, which recreates every row (and its TouchArea) before the second
     // click arrives, so a per-row double-clicked callback never fires.

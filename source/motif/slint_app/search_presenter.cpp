@@ -106,7 +106,7 @@ auto search_presenter::search(motif::db::zobrist_hash const hash, motif::db::sea
     }
 
     // The previous page stays in place while the query runs: the panel keeps
-    // showing it, labelled as previous, with a progress indicator instead of
+    // showing it, labeled as previous, with a progress indicator instead of
     // blanking, and the next accepted completion (result or error) replaces it
     // wholesale. active_filter therefore keeps describing the displayed page;
     // the in-flight filter waits in pending_filter.
@@ -117,8 +117,8 @@ auto search_presenter::search(motif::db::zobrist_hash const hash, motif::db::sea
     state_.current_hash = hash;
     active_progress_ = std::make_shared<motif::db::work_progress>();
     active_progress_->begin(motif::db::work_phase::finding_games);
-    return std::optional<search_query> {search_query {
-        .generation = state_.query_generation, .hash = hash, .filter = std::move(filter), .progress = active_progress_}};
+    return std::optional<search_query> {
+        search_query {.generation = state_.query_generation, .hash = hash, .filter = std::move(filter), .progress = active_progress_}};
 }
 
 auto search_presenter::progress() const -> search_progress_view

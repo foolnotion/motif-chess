@@ -724,7 +724,8 @@ TEST_CASE("describe_search_progress: a step with no count reports no fraction", 
 
 TEST_CASE("describe_search_progress: a counter that overshoots its total stays at one", "[motif-slint-app]")
 {
-    auto const view = motif::slint_app::describe_search_progress({.phase = motif::db::work_phase::reading_games, .completed = 50, .total = 10});
+    auto const view =
+        motif::slint_app::describe_search_progress({.phase = motif::db::work_phase::reading_games, .completed = 50, .total = 10});
     REQUIRE(view.fraction.has_value());
     CHECK(*view.fraction == 1.0);
 }

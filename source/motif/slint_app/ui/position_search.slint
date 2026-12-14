@@ -122,15 +122,15 @@ export component PositionSearchPanel inherits Rectangle {
         root.last-click-row = -1;
     }
 
-    // A double click is recognised here, the same way the games list does
+    // A double click is recognized here, the same way the games list does
     // it, so both lists open a game identically: a click selects, a second
     // click on the same row within half a second opens.
     property <int> last-click-row: -1;
     property <duration> last-click-time;
     property <string> searching-text: root.search-progress-label == "" ? "Searching…" : root.search-progress-label + (root.search-progress >= 0 ? " " + Math.round(root.search-progress * 100) + "%" : "…");
 
-    // Continuation table geometry and bar colours. White, draw and black
-    // segments read as the pieces' own colours in both schemes.
+    // Continuation table geometry and bar colors. White, draw and black
+    // segments read as the pieces' own colors in both schemes.
     property <length> table-move-width: 60px;
     property <length> table-games-width: 90px;
     property <length> table-direct-width: 90px;

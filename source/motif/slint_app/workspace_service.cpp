@@ -181,7 +181,8 @@ auto workspace_service::persist_config(workspace_config const& config) -> result
     }
 
     if (config_load_error_) {
-        error_message_ = "Workspace settings were not saved because the existing configuration file could not be loaded and was left untouched: "
+        error_message_ =
+            "Workspace settings were not saved because the existing configuration file could not be loaded and was left untouched: "
             + config_load_error_->message;
         return tl::unexpected {error_code::database_failure};
     }

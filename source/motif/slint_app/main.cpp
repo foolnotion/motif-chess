@@ -196,7 +196,8 @@ void publish_browser(WorkspaceWindow& window, motif::slint_app::game_browser_sta
         window.set_game_active_title("");
     }
     if (state.loading) {
-        window.set_game_loading_title(shared_string(state.loading_title.empty() ? "Loading game…" : "Loading " + state.loading_title + "…"));
+        window.set_game_loading_title(
+            shared_string(state.loading_title.empty() ? "Loading game…" : "Loading " + state.loading_title + "…"));
     } else {
         window.set_game_loading_title("");
     }
@@ -610,8 +611,10 @@ class async_browser_runner
         if (shared->pending_external_activation && shared->presenter) {
             auto request = *shared->pending_external_activation;
             shared->pending_external_activation.reset();
-            run_external_activation(
-                shared, shared->presenter->prepare_external_activation(request.game_id, std::move(request.title)), request.ply, request.epoch);
+            run_external_activation(shared,
+                                    shared->presenter->prepare_external_activation(request.game_id, std::move(request.title)),
+                                    request.ply,
+                                    request.epoch);
         }
     }
 
@@ -801,8 +804,11 @@ class async_browser_runner
             return;
         }
         if (shared->busy.exchange(true, std::memory_order_acq_rel)) {
-            shared->pending_external_activation = pending_external_activation {
-                .game_id = request->game_id, .ply = ply, .epoch = epoch, .title = shared->presenter ? shared->presenter->state().loading_title : std::string {}};
+            shared->pending_external_activation =
+                pending_external_activation {.game_id = request->game_id,
+                                             .ply = ply,
+                                             .epoch = epoch,
+                                             .title = shared->presenter ? shared->presenter->state().loading_title : std::string {}};
             return;
         }
         if (auto locked = shared->window.lock()) {
@@ -1184,7 +1190,8 @@ class async_search_runner
             return std::nullopt;
         }
         auto const& match = state_->presenter->state().matches[row];
-        return match_ref {.id = match.game.id, .ply = static_cast<std::size_t>(match.ply), .title = match.game.white + " – " + match.game.black};
+        return match_ref {
+            .id = match.game.id, .ply = static_cast<std::size_t>(match.ply), .title = match.game.white + " – " + match.game.black};
     }
 
     void dismiss_error()
@@ -1284,15 +1291,18 @@ class async_search_runner
             (*locked)->set_search_busy(true);
         }
         auto weak = std::weak_ptr<state> {shared};
-        shared->progress_timer.start(slint::TimerMode::Repeated, std::chrono::milliseconds {100}, [weak]() {
-            if (auto current = weak.lock(); current && current->presenter) {
-                if (auto locked = current->window.lock()) {
-                    auto const progress = current->presenter->progress();
-                    (*locked)->set_search_progress(static_cast<float>(progress.fraction.value_or(-1.0)));
-                    (*locked)->set_search_progress_label(shared_string(progress.label));
-                }
-            }
-        });
+        shared->progress_timer.start(slint::TimerMode::Repeated,
+                                     std::chrono::milliseconds {100},
+                                     [weak]()
+                                     {
+                                         if (auto current = weak.lock(); current && current->presenter) {
+                                             if (auto locked = current->window.lock()) {
+                                                 auto const progress = current->presenter->progress();
+                                                 (*locked)->set_search_progress(static_cast<float>(progress.fraction.value_or(-1.0)));
+                                                 (*locked)->set_search_progress_label(shared_string(progress.label));
+                                             }
+                                         }
+                                     });
         auto presenter = shared->presenter;
         auto const lifetime = shared->lifetime;
         auto const lifetime_token = lifetime->load(std::memory_order_acquire);
@@ -1452,7 +1462,7 @@ enum class native_path_kind : std::uint8_t
     open_engine,
 };
 
-// Runs a blocking native dialog. A cancelled dialog yields nullopt without
+// Runs a blocking native dialog. A canceled dialog yields nullopt without
 // touching the window; a dialog failure is reported through the window's error text.
 auto choose_native_path(WorkspaceWindow& window, native_path_kind const kind) -> std::optional<std::string>
 {
@@ -1469,8 +1479,7 @@ auto choose_native_path(WorkspaceWindow& window, native_path_kind const kind) ->
         case native_path_kind::open_database:
             result = NFD_PickFolderU8(&selected, nullptr);
             break;
-        case native_path_kind::open_pgn:
-        {
+        case native_path_kind::open_pgn: {
             auto const filters = std::array {nfdu8filteritem_t {"PGN files", "pgn"}};
             result = NFD_OpenDialogU8(&selected, filters.data(), static_cast<nfdfiltersize_t>(filters.size()), nullptr);
             break;
@@ -1851,11 +1860,11 @@ auto main() -> int
                                        { search.search_if_hash_changed(hash, browser.active_filter()); });
     auto runner = async_workspace_runner {service, window, browser, board, search};
     // The engine analyzes the board's position, whichever way it changed; it stops when the board is detached.
-    auto engine = motif::slint_app::engine_controller {
-        *window,
-        service,
-        [&runner]() -> bool { return runner.is_busy(); },
-        [&window]() -> std::optional<std::string> { return choose_native_path(*window, native_path_kind::open_engine); }};
+    auto engine = motif::slint_app::engine_controller {*window,
+                                                       service,
+                                                       [&runner]() -> bool { return runner.is_busy(); },
+                                                       [&window]() -> std::optional<std::string>
+                                                       { return choose_native_path(*window, native_path_kind::open_engine); }};
     board.set_fen_changed_handler([&engine](std::string const& fen) -> void { engine.set_position(fen); });
     search.set_retry_on_database_failure([&importer]() -> bool { return importer.active(); });
     auto import_timer = slint::Timer {};

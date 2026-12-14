@@ -20,7 +20,6 @@
 
 #include "motif/slint_app/dock_layout.hpp"
 #include "motif/slint_app/workspace_service.hpp"
-
 #include "workspace.h"
 
 namespace motif::slint_app
@@ -97,9 +96,8 @@ class dock_controller
             auto const& area = view_.areas[index];
             auto tabs = std::vector<DockTab> {};
             for (auto const panel : area.tabs) {
-                tabs.push_back(DockTab {.id = shared(dock_panel_name(panel)),
-                                        .title = shared(dock_panel_title(panel)),
-                                        .selected = panel == area.selected});
+                tabs.push_back(DockTab {
+                    .id = shared(dock_panel_name(panel)), .title = shared(dock_panel_title(panel)), .selected = panel == area.selected});
             }
             // Reuse the row's tab model when there is one, so tabs keep their widgets.
             auto tab_model = std::shared_ptr<slint::VectorModel<DockTab>> {};
@@ -137,8 +135,10 @@ class dock_controller
 
         auto frames = std::vector<DockPanelFrame> {};
         for (auto const& content : view_.panel_content) {
-            frames.push_back(content ? DockPanelFrame {.shown = true, .x = content->x, .y = content->y, .width = content->width, .height = content->height}
-                                     : DockPanelFrame {});
+            frames.push_back(
+                content
+                    ? DockPanelFrame {.shown = true, .x = content->x, .y = content->y, .width = content->width, .height = content->height}
+                    : DockPanelFrame {});
         }
         sync_rows(*frames_, std::move(frames));
 
@@ -146,10 +146,7 @@ class dock_controller
         window_.set_dock_min_height(view_.min_stage.height);
     }
 
-    void report(std::string const& message)
-    {
-        window_.set_error_text(shared(message));
-    }
+    void report(std::string const& message) { window_.set_error_text(shared(message)); }
 
     // Applies one change to a copy of the layout and adopts the result. A valid
     // change is shown even when saving it fails (the service keeps it for the
@@ -189,7 +186,8 @@ class dock_controller
             {
                 constexpr float tolerance {0.01F};
                 if (width <= 0.0F || height <= 0.0F
-                    || (std::fabs(width - stage_.width) < tolerance && std::fabs(height - stage_.height) < tolerance)) {
+                    || (std::fabs(width - stage_.width) < tolerance && std::fabs(height - stage_.height) < tolerance))
+                {
                     return;
                 }
                 stage_ = dock_size {.width = width, .height = height};
@@ -211,7 +209,10 @@ class dock_controller
         // appends. An edge drop on the whole dock (the root of a split layout)
         // takes a smaller share than one on a single area.
         window_.on_dock_drop_requested(
-            [this](slint::SharedString const& panel_name, slint::SharedString const& area, slint::SharedString const& edge_name, std::int32_t slot) -> void
+            [this](slint::SharedString const& panel_name,
+                   slint::SharedString const& area,
+                   slint::SharedString const& edge_name,
+                   std::int32_t slot) -> void
             {
                 auto const panel = parse_dock_panel(as_string(panel_name));
                 auto const edge = edge_name.empty() ? std::nullopt : parse_dock_edge(as_string(edge_name));
@@ -242,7 +243,7 @@ class dock_controller
                 }
             });
 
-        // Moves a panel past its next neighbour in the area.
+        // Moves a panel past its next neighbor in the area.
         window_.on_dock_reorder_requested(
             [this](slint::SharedString const& panel_name, std::int32_t delta) -> void
             {
@@ -258,7 +259,8 @@ class dock_controller
                             return tl::unexpected {dock_error::panel_not_placed};
                         }
                         auto const count = static_cast<std::ptrdiff_t>(layout.node(from->area)->tabs.size());
-                        auto const target = static_cast<std::ptrdiff_t>(from->index) + (delta < 0 ? std::ptrdiff_t {-1} : std::ptrdiff_t {1});
+                        auto const target =
+                            static_cast<std::ptrdiff_t>(from->index) + (delta < 0 ? std::ptrdiff_t {-1} : std::ptrdiff_t {1});
                         if (target < 0 || target >= count) {
                             return {};
                         }
@@ -290,7 +292,8 @@ class dock_controller
         window_.on_dock_resize_requested(
             [this](slint::SharedString const& path, float first_extent) -> void
             {
-                change([&](dock_layout& layout) -> dock_status { return resize_split_to(layout, view_, as_string(path), first_extent); }, false);
+                change([&](dock_layout& layout) -> dock_status { return resize_split_to(layout, view_, as_string(path), first_extent); },
+                       false);
             });
 
         window_.on_dock_resize_finished(

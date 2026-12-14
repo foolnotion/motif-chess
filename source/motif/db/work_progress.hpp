@@ -12,12 +12,12 @@ namespace motif::db
 enum class work_phase : std::uint8_t
 {
     idle,
-    finding_games,        // decoding the posting list and matching games
-    applying_filters,     // narrowing the games by player, result, rating
-    reading_games,        // loading game moves from the store
-    replaying_moves,      // walking each game's moves to the continuation
-    counting_positions,   // counting games per continuation
-    finishing,            // formatting what was found
+    finding_games,  // decoding the posting list and matching games
+    applying_filters,  // narrowing the games by player, result, rating
+    reading_games,  // loading game moves from the store
+    replaying_moves,  // walking each game's moves to the continuation
+    counting_positions,  // counting games per continuation
+    finishing,  // formatting what was found
 };
 
 struct work_snapshot

@@ -69,7 +69,7 @@ class workspace_service
     // splitter). An invalid layout is rejected and changes nothing. Follow with save_layout() once the change settles.
     auto preview_layout(dock_layout const& layout) -> result<void>;
 
-    // Persists the layout currently in use, with the same failure behaviour as set_layout.
+    // Persists the layout currently in use, with the same failure behavior as set_layout.
     auto save_layout() -> result<void>;
 
     // Why the existing configuration file could not be loaded, if it could not; a missing file is not a failure.
