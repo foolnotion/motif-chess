@@ -465,6 +465,52 @@ TEST_CASE("search_presenter: a stale query error cannot replace current state", 
     CHECK(presenter.state().error_text.empty());
 }
 
+TEST_CASE("search_presenter: a running query keeps the previous page visible until it completes", "[motif-slint-app]")
+{
+    auto database = motif::db::database_manager::create_scratch();
+    REQUIRE(database.has_value());
+    REQUIRE(database->insert_game(make_game({"e4", "e5"})).has_value());
+    REQUIRE(database->insert_game(make_game({"d4", "d5"})).has_value());
+    REQUIRE(database->rebuild_position_postings().has_value());
+    auto presenter = motif::slint_app::search_presenter {*database};
+
+    REQUIRE(load(presenter, dispatch(presenter, hash_after({"e4"}), empty_filter())).value_or(false));
+    REQUIRE(presenter.state().matches.size() == 1);
+    REQUIRE_FALSE(presenter.state().continuations.empty());
+
+    auto const next = dispatch(presenter, hash_after({"d4"}), empty_filter());
+    CHECK(presenter.state().searching);
+    CHECK(presenter.state().matches.size() == 1);
+    CHECK(presenter.state().total_matches == 1);
+    CHECK_FALSE(presenter.state().continuations.empty());
+    CHECK(presenter.state().current_hash == hash_after({"d4"}));
+
+    REQUIRE(load(presenter, next).value_or(false));
+    CHECK_FALSE(presenter.state().searching);
+    CHECK(presenter.state().matches.size() == 1);
+}
+
+TEST_CASE("search_presenter: the active filter keeps describing the displayed page until the query completes", "[motif-slint-app]")
+{
+    auto database = motif::db::database_manager::create_scratch();
+    REQUIRE(database.has_value());
+    REQUIRE(database->insert_game(make_game({"e4", "e5"})).has_value());
+    REQUIRE(database->rebuild_position_postings().has_value());
+    auto presenter = motif::slint_app::search_presenter {*database};
+
+    REQUIRE(load(presenter, dispatch(presenter, hash_after({"e4"}), empty_filter())).value_or(false));
+    REQUIRE_FALSE(presenter.state().active_filter.result.has_value());
+
+    auto filtered = empty_filter();
+    filtered.result = "1-0";
+    auto const next = dispatch(presenter, hash_after({"e4"}), filtered);
+    CHECK_FALSE(presenter.state().active_filter.result.has_value());
+    CHECK(presenter.state().pending_filter.result == std::optional<std::string> {"1-0"});
+
+    REQUIRE(load(presenter, next).value_or(false));
+    CHECK(presenter.state().active_filter.result == std::optional<std::string> {"1-0"});
+}
+
 TEST_CASE("search_presenter: an accepted query error clears prior result payload", "[motif-slint-app]")
 {
     auto database = motif::db::database_manager::create_scratch();
@@ -581,4 +627,119 @@ TEST_CASE("search_presenter: position search and opening stats meet interaction 
     auto const p99_index = ((performance_sample_count * 99U + 99U) / 100U) - 1U;
     CHECK(position_samples[p99_index] < position_search_limit);
     CHECK(stats_samples[p99_index] < opening_stats_limit);
+}
+
+TEST_CASE("search_presenter: progress describes a running query and clears when it completes", "[motif-slint-app]")
+{
+    auto database = motif::db::database_manager::create_scratch();
+    REQUIRE(database.has_value());
+    REQUIRE(database->insert_game(make_game({"e4", "e5"})).has_value());
+    REQUIRE(database->rebuild_position_postings().has_value());
+    auto presenter = motif::slint_app::search_presenter {*database};
+
+    CHECK(presenter.progress().label.empty());
+    CHECK_FALSE(presenter.progress().fraction.has_value());
+
+    auto const query = dispatch(presenter, hash_after({"e4"}), empty_filter());
+    REQUIRE(query.progress != nullptr);
+    CHECK(presenter.progress().label == "Finding games");
+    CHECK_FALSE(presenter.progress().fraction.has_value());
+
+    REQUIRE(load(presenter, query).value_or(false));
+    CHECK(presenter.progress().label.empty());
+}
+
+TEST_CASE("search_presenter: a filtered query finishes with every counted step complete", "[motif-slint-app]")
+{
+    auto database = motif::db::database_manager::create_scratch();
+    REQUIRE(database.has_value());
+    auto alice = make_game({"e4", "e5", "Nf3"});
+    alice.white.name = "Alice";
+    REQUIRE(database->insert_game(alice).has_value());
+    REQUIRE(database->rebuild_position_postings().has_value());
+    auto presenter = motif::slint_app::search_presenter {*database};
+
+    auto filter = empty_filter();
+    filter.player_name = "Alice";
+    auto const query = dispatch(presenter, hash_after({"e4"}), filter);
+    REQUIRE(presenter.execute_query(query).has_value());
+
+    // The backend's last step is the uncounted closing one, so the view
+    // names it without claiming a percentage.
+    auto const done = query.progress->snapshot();
+    CHECK(done.phase == motif::db::work_phase::finishing);
+    auto const view = motif::slint_app::describe_search_progress(done);
+    CHECK(view.label == "Preparing results");
+    CHECK_FALSE(view.fraction.has_value());
+}
+
+TEST_CASE("describe_search_progress: a counted step reports its own completed ratio and label", "[motif-slint-app]")
+{
+    using motif::db::work_phase;
+    using motif::slint_app::describe_search_progress;
+
+    auto const reading = describe_search_progress({.phase = work_phase::reading_games, .completed = 250, .total = 1000});
+    CHECK(reading.label == "Reading games");
+    REQUIRE(reading.fraction.has_value());
+    CHECK(*reading.fraction == 0.25);
+
+    // The ratio restarts with the next step rather than continuing a shared bar.
+    auto const replaying = describe_search_progress({.phase = work_phase::replaying_moves, .completed = 0, .total = 4000});
+    CHECK(replaying.label == "Replaying moves");
+    REQUIRE(replaying.fraction.has_value());
+    CHECK(*replaying.fraction == 0.0);
+
+    auto const counting = describe_search_progress({.phase = work_phase::counting_positions, .completed = 20, .total = 20});
+    CHECK(counting.label == "Counting continuations");
+    REQUIRE(counting.fraction.has_value());
+    CHECK(*counting.fraction == 1.0);
+}
+
+TEST_CASE("describe_search_progress: a step with no count reports no fraction", "[motif-slint-app]")
+{
+    using motif::db::work_phase;
+    using motif::slint_app::describe_search_progress;
+
+    CHECK(describe_search_progress({.phase = work_phase::idle}).label.empty());
+    CHECK_FALSE(describe_search_progress({.phase = work_phase::idle}).fraction.has_value());
+
+    auto const finding = describe_search_progress({.phase = work_phase::finding_games});
+    CHECK(finding.label == "Finding games");
+    CHECK_FALSE(finding.fraction.has_value());
+
+    auto const filtering = describe_search_progress({.phase = work_phase::applying_filters});
+    CHECK(filtering.label == "Applying filters");
+    CHECK_FALSE(filtering.fraction.has_value());
+
+    // Finishing is not counted work, so it must not claim completion.
+    auto const finishing = describe_search_progress({.phase = work_phase::finishing});
+    CHECK(finishing.label == "Preparing results");
+    CHECK_FALSE(finishing.fraction.has_value());
+
+    // A counted step with nothing to count has no ratio either.
+    auto const empty = describe_search_progress({.phase = work_phase::replaying_moves, .completed = 0, .total = 0});
+    CHECK(empty.label == "Replaying moves");
+    CHECK_FALSE(empty.fraction.has_value());
+}
+
+TEST_CASE("describe_search_progress: a counter that overshoots its total stays at one", "[motif-slint-app]")
+{
+    auto const view = motif::slint_app::describe_search_progress({.phase = motif::db::work_phase::reading_games, .completed = 50, .total = 10});
+    REQUIRE(view.fraction.has_value());
+    CHECK(*view.fraction == 1.0);
+}
+
+TEST_CASE("work_progress: a sample never reports more done than the total", "[motif-slint-app]")
+{
+    auto progress = motif::db::work_progress {};
+    progress.begin(motif::db::work_phase::reading_games, 10);
+    progress.advance(4);
+    CHECK(progress.snapshot().completed == 4);
+    progress.advance(100);
+    CHECK(progress.snapshot().completed == 10);
+
+    // Beginning a phase restarts the count.
+    progress.begin(motif::db::work_phase::replaying_moves, 8);
+    CHECK(progress.snapshot().completed == 0);
+    CHECK(progress.snapshot().total == 8);
 }

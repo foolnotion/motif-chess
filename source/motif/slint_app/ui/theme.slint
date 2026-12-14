@@ -1,0 +1,43 @@
+import { Palette } from "std-widgets.slint";
+
+// Restrained desktop palette shared by every Motif panel. The cosmic widget
+// style supplies a saturated cyan accent that is too loud for data-dense
+// panels, so surfaces, text, selection and highlights come from here instead
+// of Palette. The scheme still follows the system (Palette.color-scheme):
+// cool grey surfaces with one muted steel-blue accent in both variants.
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    // Surfaces: the window and panel body, a slightly offset band for zebra
+    // rows and headers, and the hairline between them.
+    out property <color> background: dark ? #1d2024 : #f5f6f7;
+    out property <color> surface: dark ? #23272c : #eceef0;
+    out property <color> border: dark ? #343a41 : #cfd4d9;
+
+    // Text: primary, and secondary for labels, metadata and empty states.
+    out property <color> foreground: dark ? #d5d9dd : #24292e;
+    out property <color> foreground-muted: dark ? #8d96a0 : #5d6872;
+
+    // Selection is a tinted surface, never a saturated fill, so selected rows
+    // keep the normal text colour and stay legible.
+    out property <color> selection-background: dark ? #2d3a49 : #d6e0eb;
+    out property <color> selection-foreground: dark ? #e8ebee : #1b2530;
+    out property <color> selection-border: dark ? #5f7f9f : #6f8eab;
+
+    // Accent: one steel blue for emphasis text and filled controls.
+    out property <color> accent: dark ? #7f9db9 : #476a8a;
+    out property <color> accent-foreground: dark ? #14181c : #ffffff;
+
+    // Type scale shared by every panel. Rows, labels and status lines use
+    // font-size-body; secondary captions and counts use font-size-caption.
+    // Standard widgets (Button, ComboBox) keep the style's own size.
+    out property <length> font-size-body: 13px;
+    out property <length> font-size-caption: 11px;
+
+    // Board overlays, kept translucent so the square colour stays readable.
+    out property <color> square-light: #ead9b8;
+    out property <color> square-dark: #b08b68;
+    out property <color> highlight-selected: #6f8fb066;
+    out property <color> highlight-last-move: #c9b26a55;
+    out property <color> highlight-legal-target: #5f7f9f88;
+}

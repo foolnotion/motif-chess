@@ -190,6 +190,8 @@ auto game_browser_presenter::prepare_activation() -> browser_result<activation_r
     }
     ++state_.activation_generation;
     state_.error_text.clear();
+    state_.loading = true;
+    state_.loading_title = loading_title_for(state_.selected_game_id, {});
     return activation_request {.generation = state_.activation_generation, .game_id = state_.selected_game_id};
 }
 
@@ -208,7 +210,12 @@ auto game_browser_presenter::execute_activation(activation_request const& reques
 
 auto game_browser_presenter::apply_activation(loaded_game game) -> browser_result<bool>
 {
-    if (game.generation != state_.activation_generation || !state_.has_selection || game.game_id != state_.selected_game_id) {
+    if (game.generation != state_.activation_generation) {
+        return false;
+    }
+    state_.loading = false;
+    state_.loading_title.clear();
+    if (!state_.has_selection || game.game_id != state_.selected_game_id) {
         return false;
     }
     state_.active_game_id = game.game_id;
@@ -222,14 +229,23 @@ auto game_browser_presenter::apply_activation_error(std::uint64_t const generati
     if (generation != state_.activation_generation) {
         return false;
     }
+    // The caller clears the board when activation fails, so the browser must
+    // not keep advertising the previously loaded game.
+    state_.loading = false;
+    state_.loading_title.clear();
+    state_.active_game_id = {};
+    state_.active_game.reset();
     state_.error_text = std::move(activation_error.message);
     return true;
 }
 
-auto game_browser_presenter::prepare_external_activation(motif::db::game_id const game_id) -> browser_result<activation_request>
+auto game_browser_presenter::prepare_external_activation(motif::db::game_id const game_id, std::string fallback_title)
+    -> browser_result<activation_request>
 {
     ++state_.activation_generation;
     state_.error_text.clear();
+    state_.loading = true;
+    state_.loading_title = loading_title_for(game_id, std::move(fallback_title));
     return activation_request {.generation = state_.activation_generation, .game_id = game_id};
 }
 
@@ -238,6 +254,8 @@ auto game_browser_presenter::apply_external_activation(loaded_game game) -> brow
     if (game.generation != state_.activation_generation) {
         return false;
     }
+    state_.loading = false;
+    state_.loading_title.clear();
     state_.active_game_id = game.game_id;
     state_.active_game = std::move(game.game);
     // Keep the row selection in sync with the activated game so the list
@@ -273,6 +291,15 @@ void game_browser_presenter::dismiss_error() noexcept
 auto game_browser_presenter::state() const noexcept -> game_browser_state const&
 {
     return state_;
+}
+
+auto game_browser_presenter::loading_title_for(motif::db::game_id const game_id, std::string fallback_title) const -> std::string
+{
+    auto const entry = std::ranges::find(state_.games, game_id, &motif::db::game_list_entry::id);
+    if (entry == state_.games.end()) {
+        return fallback_title;
+    }
+    return entry->white + " – " + entry->black;
 }
 
 auto game_browser_presenter::make_query(std::size_t const page_index) -> browser_result<browser_query>

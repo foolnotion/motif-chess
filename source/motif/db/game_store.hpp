@@ -14,6 +14,7 @@
 
 #include "motif/db/error.hpp"
 #include "motif/db/types.hpp"
+#include "motif/db/work_progress.hpp"
 
 // Forward declaration — callers own the connection; game_store is non-owning.
 struct sqlite3;
@@ -143,8 +144,12 @@ class game_store
     auto get(game_id game_key) const -> result<game>;
     // Precondition: game_ids contains no duplicates (duplicate entries are
     // silently dropped by the unordered_map; deduplicate before calling).
-    auto get_game_contexts(std::vector<game_id> const& game_ids) -> result<gtl::flat_hash_map<game_id, game_context>>;
-    auto get_game_contexts(std::vector<game_id> const& game_ids) const -> result<gtl::flat_hash_map<game_id, game_context>>;
+    // When progress is given, each loaded batch advances it by the number of
+    // games requested in that batch; the caller begins the phase.
+    auto get_game_contexts(std::vector<game_id> const& game_ids, work_progress* progress = nullptr)
+        -> result<gtl::flat_hash_map<game_id, game_context>>;
+    auto get_game_contexts(std::vector<game_id> const& game_ids, work_progress* progress = nullptr) const
+        -> result<gtl::flat_hash_map<game_id, game_context>>;
     auto find_games(search_filter const& filter) const -> result<game_list_result>;
     // Returns all IDs from game_ids that satisfy the metadata filter; no pagination cap.
     auto find_game_ids_with_filter(std::vector<game_id> const& game_ids, search_filter const& filter) const -> result<std::vector<game_id>>;

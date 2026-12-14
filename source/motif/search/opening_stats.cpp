@@ -164,7 +164,9 @@ auto build_stats(motif::db::database_manager const& database,
 namespace motif::search::opening_stats
 {
 
-auto query(motif::db::database_manager const& database, motif::db::zobrist_hash const hash) -> result<stats>
+static auto query_unfiltered(motif::db::database_manager const& database,
+                             motif::db::zobrist_hash const hash,
+                             motif::db::work_progress* const progress) -> result<stats>
 {
     auto const started = std::chrono::steady_clock::now();
 
@@ -198,7 +200,7 @@ auto query(motif::db::database_manager const& database, motif::db::zobrist_hash 
     }
     auto const counted_at = std::chrono::steady_clock::now();
 
-    auto rows_res = database.query_unfiltered_opening_stats(hash);
+    auto rows_res = database.query_unfiltered_opening_stats(hash, progress);
     if (!rows_res) {
         return tl::unexpected {error_code::io_failure};
     }
@@ -212,7 +214,15 @@ auto query(motif::db::database_manager const& database, motif::db::zobrist_hash 
                    std::chrono::duration_cast<std::chrono::microseconds>(aggregated_at - counted_at).count());
     }
 
+    if (progress != nullptr) {
+        progress->begin(motif::db::work_phase::finishing);
+    }
     return build_stats(database, hash, *rows_res, total_games);
+}
+
+auto query(motif::db::database_manager const& database, motif::db::zobrist_hash const hash) -> result<stats>
+{
+    return query_unfiltered(database, hash, nullptr);
 }
 
 auto query_elo_distribution(motif::db::database_manager const& database,
@@ -233,14 +243,16 @@ auto query_elo_distribution(motif::db::database_manager const& database,
     return std::move(*res);
 }
 
-auto query(motif::db::database_manager const& database, motif::db::zobrist_hash const hash, motif::db::search_filter const& filter)
-    -> result<stats>
+auto query(motif::db::database_manager const& database,
+           motif::db::zobrist_hash const hash,
+           motif::db::search_filter const& filter,
+           motif::db::work_progress* const progress) -> result<stats>
 {
     bool const has_metadata = filter.player_name.has_value() || filter.min_elo.has_value() || filter.max_elo.has_value()
         || filter.result.has_value() || filter.eco_prefix.has_value();
 
     if (!has_metadata) {
-        return query(database, hash);
+        return query_unfiltered(database, hash, progress);
     }
 
     // One generation for the postings query, store() filter and context reads below.
@@ -257,6 +269,9 @@ auto query(motif::db::database_manager const& database, motif::db::zobrist_hash 
     auto meta_filter = filter;
     meta_filter.position = std::nullopt;
 
+    if (progress != nullptr) {
+        progress->begin(motif::db::work_phase::applying_filters);
+    }
     auto filtered_ids_res = database.store().find_game_ids_with_filter(*all_ids_res, meta_filter);
     if (!filtered_ids_res) {
         return tl::unexpected {error_code::io_failure};
@@ -266,11 +281,14 @@ auto query(motif::db::database_manager const& database, motif::db::zobrist_hash 
     }
     auto const& filtered_ids = *filtered_ids_res;
 
-    auto rows_res = database.query_filtered_opening_stats(hash, filtered_ids);
+    auto rows_res = database.query_filtered_opening_stats(hash, filtered_ids, progress);
     if (!rows_res) {
         return tl::unexpected {error_code::io_failure};
     }
 
+    if (progress != nullptr) {
+        progress->begin(motif::db::work_phase::finishing);
+    }
     return build_stats(database, hash, *rows_res, static_cast<std::uint32_t>(filtered_ids.size()));
 }
 

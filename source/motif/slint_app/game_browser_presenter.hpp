@@ -86,6 +86,11 @@ struct game_browser_state
     bool has_selection {false};
     motif::db::game_id active_game_id {};
     std::optional<motif::db::game> active_game;
+    // True from the moment an activation is prepared until its result (game
+    // or error) is applied. loading_title names the game being opened so the
+    // UI can show progress; empty when no title is known.
+    bool loading {false};
+    std::string loading_title;
     browser_sort_column sort_column {browser_sort_column::white};
     bool sort_ascending {true};
     std::string player_filter;
@@ -127,7 +132,9 @@ class game_browser_presenter
     // selection (e.g. a search-result row): reuses the identical
     // generation-guarded, single-read activation pipeline as row
     // activation, but does not require or depend on browser row selection.
-    auto prepare_external_activation(motif::db::game_id game_id) -> browser_result<activation_request>;
+    // `fallback_title` names the game while it loads when it is not on the
+    // current browser page (e.g. a search match for another page).
+    auto prepare_external_activation(motif::db::game_id game_id, std::string fallback_title) -> browser_result<activation_request>;
     auto apply_external_activation(loaded_game game) -> browser_result<bool>;
     auto resize_column(std::size_t column, std::int32_t width) -> browser_result<void>;
 
@@ -141,6 +148,7 @@ class game_browser_presenter
     auto make_query(std::size_t page_index) -> browser_result<browser_query>;
     auto fail(browser_error error_value) -> browser_result<void>;
     auto fail_query(browser_error error_value) -> browser_result<browser_query>;
+    auto loading_title_for(motif::db::game_id game_id, std::string fallback_title) const -> std::string;
     static auto from_database_error(motif::db::error const& database_error) -> browser_error;
 };
 

@@ -3,10 +3,13 @@ if(NOT TARGET Slint::slint-compiler)
 endif()
 find_package(glaze REQUIRED)
 find_package(tl-expected REQUIRED)
+find_package(nfd CONFIG REQUIRED)
 
 add_library(motif_slint_app_service STATIC
     board_presenter.cpp
     config.cpp
+    dock_layout.cpp
+    engine_presenter.cpp
     game_browser_presenter.cpp
     import_service.cpp
     search_presenter.cpp
@@ -15,6 +18,7 @@ add_library(motif_slint_app_service STATIC
 target_link_libraries(motif_slint_app_service PUBLIC
     motif_chess
     motif_db
+    motif_engine
     motif_game_navigator
     motif_import
     motif_search
@@ -52,6 +56,7 @@ endif()
 target_link_libraries(motif_slint_app PRIVATE
     motif_slint_app_service
     Slint::Slint
+    nfd::nfd
 )
 target_compile_features(motif_slint_app PRIVATE cxx_std_23)
 

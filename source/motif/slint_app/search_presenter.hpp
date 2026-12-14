@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -9,6 +10,7 @@
 
 #include "motif/db/database_manager.hpp"
 #include "motif/db/types.hpp"
+#include "motif/db/work_progress.hpp"
 #include "motif/search/opening_stats.hpp"
 #include "motif/slint_app/error.hpp"
 
@@ -34,11 +36,32 @@ struct search_match
     std::uint16_t ply {};
 };
 
+// What the person sees while a query runs. label names the current step in
+// plain words and is empty when nothing is running. fraction is that step's
+// own share done, items processed out of items the step will process, in
+// [0, 1]; it restarts at zero when the next counted step begins. It is empty
+// when the step cannot say how much work it has, in which case the UI shows
+// an indeterminate indicator. It is never an estimate of the whole query.
+struct search_progress_view
+{
+    std::optional<double> fraction;
+    std::string label;
+};
+
+// Reports the backend's work counters for the current step only. The
+// counters are items actually processed (games read, occurrences replayed,
+// continuations counted), so the ratio never advances with time.
+[[nodiscard]] auto describe_search_progress(motif::db::work_snapshot const& snapshot) -> search_progress_view;
+
 struct search_query
 {
     std::uint64_t generation {};
     motif::db::zobrist_hash hash {};
     motif::db::search_filter filter;
+    // Written by the worker running execute_query() and sampled by the UI
+    // thread through search_presenter::progress(). search() creates it; a
+    // query built by hand may leave it empty and simply reports no progress.
+    std::shared_ptr<motif::db::work_progress> progress;
 };
 
 struct search_page
@@ -71,6 +94,8 @@ struct search_state
     std::vector<motif::search::opening_stats::continuation> continuations;
     std::int64_t total_games {0};
     motif::db::search_filter active_filter;
+    // Filter of the in-flight query; becomes active_filter when it completes.
+    motif::db::search_filter pending_filter;
     bool searching {false};
     bool auto_search {true};
     std::string error_text;
@@ -96,6 +121,11 @@ class search_presenter
     auto apply_query(search_page page) -> search_result<bool>;
     auto apply_query_error(std::uint64_t generation, search_error query_error) -> search_result<bool>;
 
+    // Progress of the query most recently returned by search(), sampled
+    // without locking; safe to call on the UI thread while the worker runs.
+    // Empty (no fraction, empty label) when no query is in flight.
+    [[nodiscard]] auto progress() const -> search_progress_view;
+
     void set_auto_search(bool enabled) noexcept;
     void dismiss_error() noexcept;
 
@@ -118,6 +148,7 @@ class search_presenter
     search_state state_;
     motif::db::zobrist_hash starting_position_hash_;
     std::optional<search_page> starting_position_cache_;
+    std::shared_ptr<motif::db::work_progress> active_progress_;
 
     // True only while the cached starting-position page still describes the
     // database: unchanged data_revision() and usable postings coverage.

@@ -104,6 +104,12 @@ For a reproducible application build with that runtime, run:
 nix build .#app-mcp
 ```
 
+### Slint renderer on Wayland
+
+On Linux, the Nix application builds use Slint's software renderer to avoid
+incompatibilities between host OpenGL drivers and pinned Nix libraries.
+No renderer configuration is needed to launch those builds.
+
 ### Dependency manager
 
 The above preset will make use of the [vcpkg][vcpkg] dependency manager. After

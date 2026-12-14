@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -29,6 +30,7 @@ namespace
 {
 
 constexpr auto startpos_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+constexpr std::size_t max_replayed_info_events = 4096;
 
 auto generate_analysis_id() -> std::string
 {
@@ -136,7 +138,9 @@ auto validate_params(analysis_params const& params) -> result<void>
     if (params.multipv < 1) {
         return tl::unexpected {error_code::invalid_analysis_params};
     }
-    if (params.depth.has_value() == params.movetime_ms.has_value()) {
+    auto const limits = static_cast<int>(params.depth.has_value()) + static_cast<int>(params.movetime_ms.has_value())
+        + static_cast<int>(params.infinite);
+    if (limits != 1) {
         return tl::unexpected {error_code::invalid_analysis_params};
     }
     if (params.depth.has_value() && *params.depth < 1) {
@@ -198,7 +202,9 @@ auto configure_position(session& sess, analysis_params const& params) -> result<
 auto make_go_params(analysis_params const& params) -> uci::go_params
 {
     uci::go_params go_cmd;
-    if (params.depth.has_value()) {
+    if (params.infinite) {
+        go_cmd.infinite = true;
+    } else if (params.depth.has_value()) {
         go_cmd.depth = params.depth;
     } else if (params.movetime_ms.has_value()) {
         go_cmd.movetime = uci::milliseconds {*params.movetime_ms};
@@ -224,6 +230,11 @@ void register_callbacks(session* sess_ptr)
             info_callback callback;
             {
                 const std::scoped_lock cb_lock {sess_ptr->callback_mutex};
+                // An infinite search never ends, so keep only the recent events for late subscribers.
+                if (sess_ptr->info_history.size() >= 2 * max_replayed_info_events) {
+                    sess_ptr->info_history.erase(sess_ptr->info_history.begin(),
+                                                 sess_ptr->info_history.end() - static_cast<std::ptrdiff_t>(max_replayed_info_events));
+                }
                 sess_ptr->info_history.push_back(event);
                 callback = sess_ptr->on_info;
             }
@@ -407,6 +418,23 @@ auto engine_manager::stop_analysis(std::string const& analysis_id) -> result<voi
         return tl::unexpected {error_code::engine_stop_failed};
     }
     sess.terminal.store(true, std::memory_order_relaxed);
+    return {};
+}
+
+auto engine_manager::release_analysis(std::string const& analysis_id) -> result<void>
+{
+    std::unique_ptr<session> sess;
+    {
+        const std::scoped_lock lock {impl_->mutex};
+        auto iter = impl_->sessions.find(analysis_id);
+        if (iter == impl_->sessions.end()) {
+            return tl::unexpected {error_code::analysis_not_found};
+        }
+        sess = std::move(iter->second);
+        impl_->sessions.erase(iter);
+    }
+    // Outside the manager lock: quit() joins the reader thread, which may be inside a callback.
+    static_cast<void>(sess->engine.quit());
     return {};
 }
 

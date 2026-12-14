@@ -7,6 +7,8 @@
 
 #include <tl/expected.hpp>
 
+#include "motif/slint_app/dock_layout.hpp"
+
 namespace motif::slint_app
 {
 
@@ -14,6 +16,7 @@ enum class config_error_code : std::uint8_t
 {
     io_failure,
     malformed_config,
+    invalid_dock_layout,
 };
 
 struct config_error
@@ -49,6 +52,9 @@ struct workspace_config
     std::vector<recent_entry> recent_databases;
     std::vector<std::string> engine_paths;
     ui_preferences ui_preferences;
+    // Arrangement only; an invalid or obsolete persisted layout loads as the default, and a version 1
+    // layout is migrated.
+    dock_layout layout {default_dock_layout()};
 };
 
 [[nodiscard]] auto config_path() -> std::filesystem::path;

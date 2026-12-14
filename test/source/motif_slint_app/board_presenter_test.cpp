@@ -26,6 +26,9 @@ constexpr std::size_t midgame_ply {150};
 constexpr int e2_file {4};
 constexpr int e2_rank {1};
 constexpr int e4_rank {3};
+constexpr std::size_t e1_index {4};
+constexpr std::size_t e8_index {60};
+constexpr std::size_t e4_square_index {28};
 constexpr int out_of_range_square {8};
 
 void skip_perf_unless_release_build()
@@ -103,15 +106,39 @@ TEST_CASE("board_presenter: empty state before any load", "[motif-slint-app]")
     CHECK_FALSE(presenter.state().selected_square.has_value());
 }
 
-TEST_CASE("board_presenter: empty state has no phantom starting position", "[motif-slint-app]")
+TEST_CASE("board_presenter: unloaded board shows the standard starting position without implying a game", "[motif-slint-app]")
+{
+    auto presenter = motif::slint_app::board_presenter {};
+
+    auto const& state = presenter.state();
+    CHECK_FALSE(state.loaded);
+    CHECK(state.fen.starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq"));
+    REQUIRE(state.square_pieces.size() == 64);
+    CHECK(state.square_pieces[e1_index] == "wK");
+    CHECK(state.square_pieces[e2_file + (e2_rank * 8)] == "wP");
+    CHECK(state.square_pieces[e8_index] == "bK");
+    CHECK(state.square_pieces[e4_square_index].empty());
+    CHECK(state.san_moves.empty());
+    CHECK(state.white_name.empty());
+    CHECK(state.black_name.empty());
+    CHECK(state.result.empty());
+}
+
+TEST_CASE("board_presenter: clear returns to the starting position display", "[motif-slint-app]")
 {
     auto database = motif::db::database_manager::create_scratch();
     REQUIRE(database.has_value());
+    auto const game_key = insert(*database, make_game({"e4", "e5"}));
     auto presenter = motif::slint_app::board_presenter {};
+    load(*database, presenter, game_key);
+    presenter.jump_to_end();
+    REQUIRE(presenter.state().square_pieces[e2_file + (e4_rank * 8)] == "wP");
 
-    auto const& squares = presenter.state().square_pieces;
-    REQUIRE(squares.size() == 64);
-    CHECK(std::ranges::all_of(squares, [](auto const& square) -> auto { return square.empty(); }));
+    presenter.clear();
+
+    CHECK_FALSE(presenter.state().loaded);
+    CHECK(presenter.state().square_pieces[e2_file + (e2_rank * 8)] == "wP");
+    CHECK(presenter.state().square_pieces[e2_file + (e4_rank * 8)].empty());
 }
 
 TEST_CASE("board_presenter: square_pieces updates after navigation", "[motif-slint-app]")

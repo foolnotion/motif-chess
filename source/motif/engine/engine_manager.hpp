@@ -26,9 +26,11 @@ struct analysis_params
     std::string fen;
     std::string engine;
     int multipv {1};
-    // Exactly one of depth or movetime_ms must be set.
+    // Exactly one of depth, movetime_ms or infinite must be set.
     std::optional<int> depth;
     std::optional<int> movetime_ms;
+    // Search until stop_analysis (UCI "go infinite"), as an interactive analysis panel does.
+    bool infinite {false};
 };
 
 struct score_value
@@ -97,6 +99,12 @@ class engine_manager
     // Stop an active analysis session.
     // Returns analysis_already_terminal if the session is already done.
     auto stop_analysis(std::string const& analysis_id) -> result<void>;
+
+    // Stop the analysis if it is still running, shut its engine process down and forget the session.
+    // After it returns no callback registered through subscribe will run again, so the caller may free
+    // whatever those callbacks refer to. Blocks until the engine process has exited; never call it from
+    // inside one of the callbacks. Returns analysis_not_found if the analysis_id is unknown.
+    auto release_analysis(std::string const& analysis_id) -> result<void>;
 
     // Register callbacks for SSE event forwarding.
     // Returns analysis_not_found if the analysis_id is unknown.

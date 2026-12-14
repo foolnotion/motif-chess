@@ -133,8 +133,16 @@ if(motif_ENABLE_SLINT_SPIKE)
 endif()
 
 if(motif_ENABLE_SLINT_APP)
+    add_executable(motif_engine_presenter_test
+        source/motif_slint_app/engine_presenter_test.cpp
+    )
+    target_link_libraries(motif_engine_presenter_test PRIVATE motif_slint_app_service Catch2::Catch2WithMain)
+    target_compile_features(motif_engine_presenter_test PRIVATE cxx_std_23)
+    catch_discover_tests(motif_engine_presenter_test)
+
     add_executable(motif_slint_app_service_test
         source/motif_slint_app/board_presenter_test.cpp
+        source/motif_slint_app/dock_layout_test.cpp
         source/motif_slint_app/import_service_test.cpp
         source/motif_slint_app/workspace_service_test.cpp
         source/motif_slint_app/game_browser_presenter_test.cpp
