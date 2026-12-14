@@ -1,10 +1,12 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -16,9 +18,12 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <nfd.h>
 #include <slint.h>
 
 #include "motif/slint_app/board_presenter.hpp"
+#include "motif/slint_app/dock_controller.hpp"
+#include "motif/slint_app/engine_controller.hpp"
 #include "motif/slint_app/game_browser_presenter.hpp"
 #include "motif/slint_app/import_service.hpp"
 #include "motif/slint_app/search_presenter.hpp"
@@ -72,7 +77,6 @@ void publish_workspace(WorkspaceWindow& window, motif::slint_app::workspace_serv
     window.set_is_scratch(service.is_temporary());
     window.set_display_name(shared_string(service.display_name()));
     window.set_active_path(shared_string(service.active_path()));
-    window.set_notation_below(service.notation_below());
 
     auto rows = std::vector<RecentEntry> {};
     rows.reserve(service.recent_databases().size());
@@ -151,6 +155,7 @@ void clear_browser(WorkspaceWindow& window)
     window.set_game_sort_column(0);
     window.set_game_sort_ascending(true);
     window.set_game_active_title("");
+    window.set_game_loading_title("");
     window.set_game_column_widths(std::make_shared<slint::VectorModel<std::int32_t>>());
     window.set_browser_busy(false);
 }
@@ -167,6 +172,7 @@ void publish_browser(WorkspaceWindow& window, motif::slint_app::game_browser_sta
             .event = shared_string(game.event),
             .date = shared_string(game.date),
             .eco = shared_string(game.eco),
+            .loaded = state.active_game.has_value() && game.id == state.active_game_id,
         });
     }
     window.set_game_rows(std::make_shared<slint::VectorModel<GameRow>>(std::move(rows)));
@@ -188,6 +194,12 @@ void publish_browser(WorkspaceWindow& window, motif::slint_app::game_browser_sta
         window.set_game_active_title(shared_string(title));
     } else {
         window.set_game_active_title("");
+    }
+    if (state.loading) {
+        window.set_game_loading_title(
+            shared_string(state.loading_title.empty() ? "Loading game…" : "Loading " + state.loading_title + "…"));
+    } else {
+        window.set_game_loading_title("");
     }
 }
 
@@ -221,7 +233,6 @@ void clear_board(WorkspaceWindow& window)
     window.set_board_result("");
     window.set_board_san_moves(std::make_shared<slint::VectorModel<slint::SharedString>>());
     window.set_board_current_ply(0);
-    window.set_board_panel_visible(true);
 }
 
 void publish_board(WorkspaceWindow& window, motif::slint_app::board_state const& state)
@@ -257,7 +268,6 @@ void publish_board(WorkspaceWindow& window, motif::slint_app::board_state const&
     window.set_board_san_moves(std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(san_moves)));
 
     window.set_board_current_ply(to_ui_count(state.current_ply));
-    window.set_board_panel_visible(state.panel_visible);
     window.set_board_error_text(shared_string(state.error_text));
 }
 
@@ -272,6 +282,8 @@ void clear_search(WorkspaceWindow& window)
     window.set_search_total_games(0);
     window.set_search_active_filter_summary("");
     window.set_search_searching(false);
+    window.set_search_progress(-1.F);
+    window.set_search_progress_label("");
     window.set_search_busy(false);
 }
 
@@ -498,16 +510,17 @@ class async_browser_runner
     // pipeline -- busy gating, worker thread, lifetime token,
     // generation-guarded completion -- rather than opening a second
     // concurrent database read, and does not touch browser row selection.
-    void activate_by_id(motif::db::game_id game_id, std::size_t ply)
+    void activate_by_id(motif::db::game_id game_id, std::size_t ply, std::string title)
     {
         if (!state_->presenter) {
             return;
         }
         if (state_->busy.load(std::memory_order_acquire)) {
-            state_->pending_external_activation = pending_external_activation {.game_id = game_id, .ply = ply, .epoch = state_->epoch};
+            state_->pending_external_activation =
+                pending_external_activation {.game_id = game_id, .ply = ply, .epoch = state_->epoch, .title = std::move(title)};
             return;
         }
-        run_external_activation(state_, state_->presenter->prepare_external_activation(game_id), ply, state_->epoch);
+        run_external_activation(state_, state_->presenter->prepare_external_activation(game_id, std::move(title)), ply, state_->epoch);
     }
 
     void resize_column(std::size_t column, std::int32_t width)
@@ -535,6 +548,7 @@ class async_browser_runner
         motif::db::game_id game_id;
         std::size_t ply;
         std::uint64_t epoch;
+        std::string title;
     };
 
     struct state
@@ -597,7 +611,10 @@ class async_browser_runner
         if (shared->pending_external_activation && shared->presenter) {
             auto request = *shared->pending_external_activation;
             shared->pending_external_activation.reset();
-            run_external_activation(shared, shared->presenter->prepare_external_activation(request.game_id), request.ply, request.epoch);
+            run_external_activation(shared,
+                                    shared->presenter->prepare_external_activation(request.game_id, std::move(request.title)),
+                                    request.ply,
+                                    request.epoch);
         }
     }
 
@@ -714,6 +731,9 @@ class async_browser_runner
         }
         if (auto locked = shared->window.lock()) {
             (*locked)->set_browser_busy(true);
+            if (shared->presenter) {
+                publish_browser(**locked, shared->presenter->state());
+            }
         }
         auto presenter = shared->presenter;
         auto const lifetime = shared->lifetime;
@@ -784,11 +804,18 @@ class async_browser_runner
             return;
         }
         if (shared->busy.exchange(true, std::memory_order_acq_rel)) {
-            shared->pending_external_activation = pending_external_activation {.game_id = request->game_id, .ply = ply, .epoch = epoch};
+            shared->pending_external_activation =
+                pending_external_activation {.game_id = request->game_id,
+                                             .ply = ply,
+                                             .epoch = epoch,
+                                             .title = shared->presenter ? shared->presenter->state().loading_title : std::string {}};
             return;
         }
         if (auto locked = shared->window.lock()) {
             (*locked)->set_browser_busy(true);
+            if (shared->presenter) {
+                publish_browser(**locked, shared->presenter->state());
+            }
         }
         auto presenter = shared->presenter;
         auto const lifetime = shared->lifetime;
@@ -853,7 +880,16 @@ class async_board_runner
         if (auto locked = state_->window.lock()) {
             clear_board(**locked);
         }
+        if (state_->fen_changed) {
+            state_->fen_changed({});
+        }
     }
+
+    // Fired after every publish with the board's current FEN, and with an empty FEN when the board is detached.
+    // Unlike the position handler it does not depend on a valid position hash and repeats are expected.
+    using fen_changed_handler = std::function<void(std::string const&)>;
+
+    void set_fen_changed_handler(fen_changed_handler handler) { state_->fen_changed = std::move(handler); }
 
     // Fired after publish only when replay produced a valid position hash.
     // A corrupt move list must not become a zero-hash position search.
@@ -902,11 +938,6 @@ class async_board_runner
     void toggle_orientation()
     {
         act([](auto& presenter) -> void { presenter.toggle_orientation(); });
-    }
-
-    void set_panel_visible(bool const visible)
-    {
-        act([visible](auto& presenter) -> void { presenter.set_panel_visible(visible); });
     }
 
     void apply_loaded_game(motif::db::game_id const game_key, motif::db::game const& game)
@@ -959,6 +990,7 @@ class async_board_runner
         std::shared_ptr<motif::slint_app::board_presenter> presenter;
         bool busy {false};
         position_changed_handler position_changed;
+        fen_changed_handler fen_changed;
     };
 
     std::shared_ptr<state> state_;
@@ -978,6 +1010,9 @@ class async_board_runner
         if (state_->presenter) {
             if (auto locked = state_->window.lock()) {
                 publish_board(**locked, state_->presenter->state());
+            }
+            if (state_->fen_changed) {
+                state_->fen_changed(state_->presenter->state().fen);
             }
             if (publish_position_change && state_->position_changed) {
                 if (auto const hash = state_->presenter->state().current_hash) {
@@ -1004,6 +1039,7 @@ class async_search_runner
 
     ~async_search_runner()
     {
+        state_->progress_timer.stop();
         state_->lifetime->fetch_add(1, std::memory_order_acq_rel);
         std::scoped_lock const lock {state_->worker_mutex};
         if (state_->worker.joinable()) {
@@ -1032,6 +1068,7 @@ class async_search_runner
 
     void detach()
     {
+        state_->progress_timer.stop();
         state_->lifetime->fetch_add(1, std::memory_order_acq_rel);
 
         ++state_->epoch;
@@ -1140,13 +1177,21 @@ class async_search_runner
 
     void publish_auto_search() { publish(); }
 
-    [[nodiscard]] auto match_at(std::size_t const row) const -> std::optional<std::pair<motif::db::game_id, std::size_t>>
+    struct match_ref
+    {
+        motif::db::game_id id;
+        std::size_t ply;
+        std::string title;
+    };
+
+    [[nodiscard]] auto match_at(std::size_t const row) const -> std::optional<match_ref>
     {
         if (!state_->presenter || row >= state_->presenter->state().matches.size()) {
             return std::nullopt;
         }
         auto const& match = state_->presenter->state().matches[row];
-        return std::make_pair(match.game.id, static_cast<std::size_t>(match.ply));
+        return match_ref {
+            .id = match.game.id, .ply = static_cast<std::size_t>(match.ply), .title = match.game.white + " – " + match.game.black};
     }
 
     void dismiss_error()
@@ -1171,6 +1216,7 @@ class async_search_runner
         std::thread worker;
         std::atomic<bool> busy {false};
         std::optional<search_query_result> pending_query;
+        slint::Timer progress_timer;
         std::optional<motif::db::zobrist_hash> last_hash;
         std::uint64_t epoch {};
         std::shared_ptr<std::atomic<std::uint64_t>> lifetime {std::make_shared<std::atomic<std::uint64_t>>(0)};
@@ -1205,6 +1251,11 @@ class async_search_runner
 
     static void complete_query(std::shared_ptr<state> const& shared, completion_key const key, search_page_result result)
     {
+        shared->progress_timer.stop();
+        if (auto locked = shared->window.lock()) {
+            (*locked)->set_search_progress(-1.F);
+            (*locked)->set_search_progress_label("");
+        }
         if (shared->epoch == key.epoch && shared->presenter) {
             if (result) {
                 (void)shared->presenter->apply_query(std::move(*result));
@@ -1239,6 +1290,19 @@ class async_search_runner
         if (auto locked = shared->window.lock()) {
             (*locked)->set_search_busy(true);
         }
+        auto weak = std::weak_ptr<state> {shared};
+        shared->progress_timer.start(slint::TimerMode::Repeated,
+                                     std::chrono::milliseconds {100},
+                                     [weak]()
+                                     {
+                                         if (auto current = weak.lock(); current && current->presenter) {
+                                             if (auto locked = current->window.lock()) {
+                                                 auto const progress = current->presenter->progress();
+                                                 (*locked)->set_search_progress(static_cast<float>(progress.fraction.value_or(-1.0)));
+                                                 (*locked)->set_search_progress_label(shared_string(progress.label));
+                                             }
+                                         }
+                                     });
         auto presenter = shared->presenter;
         auto const lifetime = shared->lifetime;
         auto const lifetime_token = lifetime->load(std::memory_order_acquire);
@@ -1390,6 +1454,51 @@ class async_workspace_runner
     }
 };
 
+enum class native_path_kind : std::uint8_t
+{
+    create_database,
+    open_database,
+    open_pgn,
+    open_engine,
+};
+
+// Runs a blocking native dialog. A canceled dialog yields nullopt without
+// touching the window; a dialog failure is reported through the window's error text.
+auto choose_native_path(WorkspaceWindow& window, native_path_kind const kind) -> std::optional<std::string>
+{
+    if (NFD_Init() != NFD_OKAY) {
+        window.set_error_text(shared_string(fmt::format("Could not open file dialog: {}", NFD_GetError())));
+        return std::nullopt;
+    }
+    nfdu8char_t* selected = nullptr;
+    auto result = NFD_ERROR;
+    switch (kind) {
+        case native_path_kind::create_database:
+            result = NFD_SaveDialogU8(&selected, nullptr, 0, nullptr, "My Database");
+            break;
+        case native_path_kind::open_database:
+            result = NFD_PickFolderU8(&selected, nullptr);
+            break;
+        case native_path_kind::open_pgn: {
+            auto const filters = std::array {nfdu8filteritem_t {"PGN files", "pgn"}};
+            result = NFD_OpenDialogU8(&selected, filters.data(), static_cast<nfdfiltersize_t>(filters.size()), nullptr);
+            break;
+        }
+        case native_path_kind::open_engine:
+            result = NFD_OpenDialogU8(&selected, nullptr, 0, nullptr);
+            break;
+    }
+    auto path = std::optional<std::string> {};
+    if (result == NFD_OKAY) {
+        path = std::string {selected};
+        NFD_FreePathU8(selected);
+    } else if (result == NFD_ERROR) {
+        window.set_error_text(shared_string(fmt::format("Could not open file dialog: {}", NFD_GetError())));
+    }
+    NFD_Quit();
+    return path;
+}
+
 void publish_import_start_error(WorkspaceWindow& window, motif::slint_app::import_error_code error)
 {
     switch (error) {
@@ -1415,31 +1524,30 @@ void register_workspace_callbacks(WorkspaceWindow& window,
                                   async_search_runner& search)
 {
     window.on_create_requested(
-        [&](slint::SharedString const& dir_path, slint::SharedString const& name) -> void
+        [&]() -> void
         {
             if (importer.active() || browser.is_busy() || board.is_busy() || search.is_busy()) {
                 return;
             }
             window.set_error_text("");
-            auto const trimmed_path = trim_whitespace(std::string_view {dir_path.data(), dir_path.size()});
-            auto const trimmed_name = trim_whitespace(std::string_view {name.data(), name.size()});
-            window.set_create_path_text(shared_string(trimmed_path));
-            window.set_create_name_text(shared_string(trimmed_name));
-            if (runner.run_create(std::string {trimmed_path}, std::string {trimmed_name})
-                == async_workspace_runner::start_outcome::accepted) {
+            auto path = choose_native_path(window, native_path_kind::create_database);
+            if (!path) {
+                return;
+            }
+            auto name = std::filesystem::path {*path}.filename().string();
+            if (runner.run_create(std::move(*path), std::move(name)) == async_workspace_runner::start_outcome::accepted) {
                 window.set_busy(true);
             }
         });
     window.on_open_requested(
-        [&](slint::SharedString const& dir_path) -> void
+        [&]() -> void
         {
             if (importer.active() || browser.is_busy() || board.is_busy() || search.is_busy()) {
                 return;
             }
             window.set_error_text("");
-            auto const trimmed_path = trim_whitespace(std::string_view {dir_path.data(), dir_path.size()});
-            window.set_open_path_text(shared_string(trimmed_path));
-            if (runner.run_open(std::string {trimmed_path}) == async_workspace_runner::start_outcome::accepted) {
+            auto path = choose_native_path(window, native_path_kind::open_database);
+            if (path && runner.run_open(std::move(*path)) == async_workspace_runner::start_outcome::accepted) {
                 window.set_busy(true);
             }
         });
@@ -1486,16 +1594,6 @@ void register_workspace_callbacks(WorkspaceWindow& window,
             board.dismiss_error();
             search.dismiss_error();
             window.set_error_text("");
-        });
-    window.on_notation_layout_toggled(
-        [&window, &service]() -> void
-        {
-            auto const notation_below = !window.get_notation_below();
-            if (auto saved = service.set_notation_below(notation_below); !saved) {
-                window.set_error_text("Could not save workspace layout preference.");
-                return;
-            }
-            window.set_notation_below(notation_below);
         });
 }
 
@@ -1630,14 +1728,6 @@ void register_board_callbacks(WorkspaceWindow& window,
             }
             board.toggle_orientation();
         });
-    window.on_board_panel_visibility_toggled(
-        [&window, &board, &importer, &runner, &browser, &search]() -> void
-        {
-            if (importer.active() || runner.is_busy() || browser.is_busy() || board.is_busy() || search.is_busy()) {
-                return;
-            }
-            board.set_panel_visible(!window.get_board_panel_visible());
-        });
 }
 
 void register_search_callbacks(WorkspaceWindow& window,
@@ -1684,8 +1774,8 @@ void register_search_callbacks(WorkspaceWindow& window,
             if (importer.active() || runner.is_busy() || browser.is_busy() || board.is_busy() || search.is_busy() || row < 0) {
                 return;
             }
-            if (auto const match = search.match_at(static_cast<std::size_t>(row))) {
-                browser.activate_by_id(match->first, match->second);
+            if (auto match = search.match_at(static_cast<std::size_t>(row))) {
+                browser.activate_by_id(match->id, match->ply, std::move(match->title));
             }
         });
 }
@@ -1701,15 +1791,21 @@ void register_import_callbacks(WorkspaceWindow& window,
 {
     constexpr auto poll_interval = std::chrono::milliseconds {200};
     window.on_import_requested(
-        [&](slint::SharedString const& path) -> void
+        [&, poll_interval]() -> void
         {
             if (runner.is_busy() || browser.is_busy() || board.is_busy() || search.is_busy()) {
                 return;
             }
             window.set_error_text("");
-            auto const trimmed_path = trim_whitespace(std::string_view {path.data(), path.size()});
-            window.set_import_path_text(shared_string(trimmed_path));
-            auto started = importer.start(service.active_database(), std::filesystem::path {trimmed_path});
+            if (importer.active()) {
+                publish_import_start_error(window, motif::slint_app::import_error_code::busy);
+                return;
+            }
+            auto path = choose_native_path(window, native_path_kind::open_pgn);
+            if (!path) {
+                return;
+            }
+            auto started = importer.start(service.active_database(), std::filesystem::path {*path});
             if (!started) {
                 publish_import_start_error(window, started.error());
                 return;
@@ -1763,6 +1859,13 @@ auto main() -> int
     board.set_position_changed_handler([&search, &browser](motif::db::zobrist_hash const hash) -> void
                                        { search.search_if_hash_changed(hash, browser.active_filter()); });
     auto runner = async_workspace_runner {service, window, browser, board, search};
+    // The engine analyzes the board's position, whichever way it changed; it stops when the board is detached.
+    auto engine = motif::slint_app::engine_controller {*window,
+                                                       service,
+                                                       [&runner]() -> bool { return runner.is_busy(); },
+                                                       [&window]() -> std::optional<std::string>
+                                                       { return choose_native_path(*window, native_path_kind::open_engine); }};
+    board.set_fen_changed_handler([&engine](std::string const& fen) -> void { engine.set_position(fen); });
     search.set_retry_on_database_failure([&importer]() -> bool { return importer.active(); });
     auto import_timer = slint::Timer {};
 
@@ -1770,11 +1873,16 @@ auto main() -> int
     clear_board(*window);
     clear_search(*window);
     publish_workspace(*window, service);
+    if (service.config_load_error()) {
+        window->set_error_text("Could not load workspace settings. The settings file was left unchanged; fix it before saving.");
+    }
     register_workspace_callbacks(*window, service, importer, runner, browser, board, search);
     register_browser_callbacks(*window, browser, importer, runner, board, search);
     register_board_callbacks(*window, board, importer, runner, browser, search);
     register_search_callbacks(*window, search, browser, importer, runner, board);
     register_import_callbacks(*window, service, importer, runner, browser, board, search, import_timer);
+    // Owns every dock callback and publishes the layout, so it must outlive window->run().
+    auto dock = motif::slint_app::dock_controller {*window, service, [&runner]() -> bool { return runner.is_busy(); }};
 
     window->run();
     return 0;

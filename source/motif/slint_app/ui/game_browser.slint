@@ -1,4 +1,5 @@
-import { Button, ComboBox, LineEdit, ListView, Palette, StyleMetrics } from "std-widgets.slint";
+import { Button, ComboBox, LineEdit, ListView, ProgressIndicator, StyleMetrics } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 
 export struct GameRow {
     white: string,
@@ -7,6 +8,9 @@ export struct GameRow {
     event: string,
     date: string,
     eco: string,
+    // True for the game currently on the board. Distinct from the row
+    // selection, which only says what Open will load next.
+    loaded: bool,
 }
 
 component TableHeader inherits Rectangle {
@@ -21,14 +25,16 @@ component TableHeader inherits Rectangle {
 
     height: 36px;
     width: root.column-width;
-    background: Palette.alternate-background;
+    background: Theme.surface;
     Text {
         x: 10px;
         width: parent.width - 18px;
         height: parent.height;
         vertical-alignment: center;
-        color: Palette.alternate-foreground;
+        color: root.active ? Theme.foreground : Theme.foreground-muted;
         text: root.title + (root.active ? (root.ascending ? "  ^" : "  v") : "");
+        overflow: elide;
+        font-size: Theme.font-size-body;
         font-weight: 600;
     }
     TouchArea {
@@ -59,6 +65,25 @@ component TableHeader inherits Rectangle {
     }
 }
 
+// One table cell. Text starts 10px in, the same inset as the column titles,
+// so headers and values line up.
+component Cell inherits Rectangle {
+    in property <string> text;
+    in property <color> foreground;
+    in property <bool> emphasized;
+    Text {
+        x: 10px;
+        width: parent.width - 14px;
+        height: parent.height;
+        text: root.text;
+        color: root.foreground;
+        font-size: Theme.font-size-body;
+        font-weight: root.emphasized ? 700 : 400;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
 export component GameBrowser inherits Rectangle {
     in property <[GameRow]> games;
     in property <int> total-count;
@@ -67,6 +92,8 @@ export component GameBrowser inherits Rectangle {
     in property <bool> has-next-page;
     in property <bool> busy;
     in property <string> active-game-title;
+    // Non-empty while a game is being opened (e.g. "Loading A – B…").
+    in property <string> loading-title;
     in-out property <int> selected-row: -1;
     in-out property <string> player-filter;
     in-out property <string> result-filter;
@@ -88,24 +115,60 @@ export component GameBrowser inherits Rectangle {
     property <length> date-width: root.column-widths.length == 6 ? root.column-widths[4] * 1px : 105px;
     property <length> eco-width: root.column-widths.length == 6 ? root.column-widths[5] * 1px : 70px;
     property <length> table-width: white-width + black-width + result-width + event-width + date-width + eco-width;
+    property <length> row-height: 34px;
 
+    // A double click is recognized here, on the browser, rather than by the
+    // row's TouchArea. Selecting a row makes the host publish a fresh row
+    // model, which recreates every row (and its TouchArea) before the second
+    // click arrives, so a per-row double-clicked callback never fires.
+    property <int> last-click-row: -1;
+    property <duration> last-click-time;
 
+    function row-clicked(index: int) {
+        keys.focus();
+        root.select-row(index);
+        if (index == root.last-click-row && animation-tick() - root.last-click-time <= 500ms) {
+            root.last-click-row = -1;
+            root.activate-selected();
+        } else {
+            root.last-click-row = index;
+            root.last-click-time = animation-tick();
+        }
+    }
+
+    // Keep the selected row in view when the arrow keys move it.
+    changed selected-row => {
+        if (root.selected-row >= 0) {
+            let top = root.selected-row * root.row-height;
+            if (top < -list.viewport-y) {
+                list.viewport-y = -top;
+            } else if (top + root.row-height > -list.viewport-y + list.visible-height) {
+                list.viewport-y = -(top + root.row-height - list.visible-height);
+            }
+        }
+    }
+
+    // Controls are stacked rather than switched on root.width: choosing a
+    // structure from the width would feed back into this component's layout
+    // size and form a binding loop with the parent's allocation.
     // The table itself scrolls horizontally. Its intrinsic column total must
     // not become the workspace sidebar's minimum width, or it defeats the
     // parent layout's proportional allocation.
     min-width: 0px;
-    background: Palette.background;
+    background: Theme.background;
 
     VerticalLayout {
         padding: StyleMetrics.layout-padding;
         spacing: StyleMetrics.layout-spacing;
 
-        HorizontalLayout {
+        // Stacked so the filter box keeps its full width in a narrow column
+        // (about 220-320px) instead of sharing a row with the result combo.
+        VerticalLayout {
             spacing: StyleMetrics.layout-spacing;
             LineEdit {
-                horizontal-stretch: 1;
                 input-type: search;
                 placeholder-text: "Filter by player";
+                font-size: Theme.font-size-body;
                 text <=> root.player-filter;
                 enabled: !root.busy;
                 edited(value) => { root.filters-changed(value, root.result-filter); }
@@ -121,78 +184,86 @@ export component GameBrowser inherits Rectangle {
             }
         }
 
-        Rectangle {
+        VerticalLayout {
             vertical-stretch: 1;
-            background: Palette.background;
-
-            VerticalLayout {
-                spacing: 0px;
-                HorizontalLayout {
-                    height: 36px;
-                    spacing: 0px;
-                    TableHeader { title: "White"; column: 0; column-width: root.white-width; active: root.sort-column == 0; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
-                    TableHeader { title: "Black"; column: 1; column-width: root.black-width; active: root.sort-column == 1; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
-                    TableHeader { title: "Result"; column: 2; column-width: root.result-width; active: root.sort-column == 2; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
-                    TableHeader { title: "Event"; column: 3; column-width: root.event-width; active: root.sort-column == 3; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
-                    TableHeader { title: "Date"; column: 4; column-width: root.date-width; active: root.sort-column == 4; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
-                    TableHeader { title: "ECO"; column: 5; column-width: root.eco-width; active: root.sort-column == 5; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
+            spacing: 0px;
+            // The header follows the list's horizontal scroll so column
+            // titles and resize handles stay aligned with the cells.
+            Rectangle {
+                height: 36px;
+                clip: true;
+                background: Theme.surface;
+                Rectangle {
+                    x: list.viewport-x;
+                    width: root.table-width;
+                    height: parent.height;
+                    HorizontalLayout {
+                        spacing: 0px;
+                        TableHeader { title: "White"; column: 0; column-width: root.white-width; active: root.sort-column == 0; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
+                        TableHeader { title: "Black"; column: 1; column-width: root.black-width; active: root.sort-column == 1; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
+                        TableHeader { title: "Result"; column: 2; column-width: root.result-width; active: root.sort-column == 2; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
+                        TableHeader { title: "Event"; column: 3; column-width: root.event-width; active: root.sort-column == 3; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
+                        TableHeader { title: "Date"; column: 4; column-width: root.date-width; active: root.sort-column == 4; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
+                        TableHeader { title: "ECO"; column: 5; column-width: root.eco-width; active: root.sort-column == 5; ascending: root.sort-ascending; busy: root.busy; sort(c, a) => { root.sort-requested(c, a); } resize(c, w) => { root.column-resized(c, w); } }
+                    }
+                }
+            }
+            // One focus stop for the whole table. Row delegates are recreated
+            // whenever the host publishes a new model, which would drop focus
+            // (and with it the arrow keys) if each row owned its own scope.
+            keys := FocusScope {
+                vertical-stretch: 1;
+                key-pressed(event) => {
+                    if (root.busy) {
+                        return reject;
+                    }
+                    if (event.text == Key.DownArrow) {
+                        root.move-selection(1);
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        root.move-selection(-1);
+                        return accept;
+                    }
+                    if (event.text == Key.Return) {
+                        root.activate-selected();
+                        return accept;
+                    }
+                    return reject;
                 }
                 list := ListView {
-                    horizontal-stretch: 1;
-                    vertical-stretch: 1;
+                    width: parent.width;
+                    height: parent.height;
                     viewport-width: max(self.width, root.table-width);
-                    for row[index] in root.games: row-scope := FocusScope {
+                    for row[index] in root.games: row-box := Rectangle {
                         property <bool> selected: index == root.selected-row;
-                        property <color> row-background: self.selected ? Palette.selection-background : (Math.mod(index, 2) == 0 ? Palette.alternate-background : Palette.background);
-                        property <color> row-foreground: self.selected ? Palette.selection-foreground : Palette.foreground;
+                        property <color> foreground: self.selected ? Theme.selection-foreground : Theme.foreground;
                         width: root.table-width;
-                        height: 34px;
-                        focus-on-tab-navigation: self.selected;
-                        key-pressed(event) => {
-                            if (root.busy) {
-                                return reject;
-                            }
-                            if (event.text == Key.DownArrow) {
-                                root.move-selection(1);
-                                return accept;
-                            }
-                            if (event.text == Key.UpArrow) {
-                                root.move-selection(-1);
-                                return accept;
-                            }
-                            if (event.text == Key.Return) {
-                                root.activate-selected();
-                                return accept;
-                            }
-                            return reject;
+                        height: root.row-height;
+                        // Selection is a tint only; the table has no per-row
+                        // outline. The loaded game gets a thin accent edge.
+                        background: self.selected ? Theme.selection-background : (Math.mod(index, 2) == 0 ? Theme.surface : Theme.background);
+                        HorizontalLayout {
+                            spacing: 0px;
+                            Cell { width: root.white-width; text: row.white; foreground: row-box.foreground; emphasized: row.loaded; }
+                            Cell { width: root.black-width; text: row.black; foreground: row-box.foreground; emphasized: row.loaded; }
+                            Cell { width: root.result-width; text: row.result; foreground: row-box.foreground; }
+                            Cell { width: root.event-width; text: row.event; foreground: row-box.foreground; }
+                            Cell { width: root.date-width; text: row.date; foreground: row-box.foreground; }
+                            Cell { width: root.eco-width; text: row.eco; foreground: row-box.foreground; }
                         }
-                        Rectangle {
-                            background: row-scope.row-background;
-                            border-width: row-scope.selected ? 1px : 0px;
-                            border-color: Palette.selection-foreground;
-                            HorizontalLayout {
-                                spacing: 0px;
-                                Text { width: root.white-width; text: "  " + row.white; color: row-scope.row-foreground; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.black-width; text: "  " + row.black; color: row-scope.row-foreground; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.result-width; text: "  " + row.result; color: row-scope.row-foreground; vertical-alignment: center; }
-                                Text { width: root.event-width; text: "  " + row.event; color: row-scope.row-foreground; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.date-width; text: "  " + row.date; color: row-scope.row-foreground; vertical-alignment: center; }
-                                Text { width: root.eco-width; text: "  " + row.eco; color: row-scope.row-foreground; vertical-alignment: center; }
-                            }
-                            TouchArea {
-                                enabled: !root.busy;
-                                clicked => {
+                        if row.loaded: Rectangle {
+                            x: 0px;
+                            width: 3px;
+                            background: Theme.accent;
+                        }
+                        TouchArea {
+                            enabled: !root.busy;
+                            clicked => { root.row-clicked(index); }
+                            pointer-event(event) => {
+                                if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
+                                    keys.focus();
                                     root.select-row(index);
-                                    row-scope.focus();
-                                }
-                                double-clicked => {
-                                    root.select-row(index);
-                                    root.activate-selected();
-                                }
-                                pointer-event(event) => {
-                                    if (event.button == PointerEventButton.right && event.kind == PointerEventKind.down) {
-                                        root.select-row(index);
-                                    }
                                 }
                             }
                         }
@@ -201,35 +272,56 @@ export component GameBrowser inherits Rectangle {
             }
         }
 
-        HorizontalLayout {
-            spacing: 8px;
+        VerticalLayout {
+            spacing: 4px;
             Text {
-                horizontal-stretch: 1;
                 text: root.total-count == 0 ? "No games" : "Games " + (root.page-index * 100 + 1) + "–" + min(root.total-count, (root.page-index + 1) * 100) + " of " + root.total-count;
-                color: Palette.alternate-foreground;
+                color: Theme.foreground-muted;
+                font-size: Theme.font-size-caption;
                 vertical-alignment: center;
                 overflow: elide;
             }
-            if root.active-game-title != "": Text {
-                horizontal-stretch: 1;
+            if root.loading-title != "": VerticalLayout {
+                spacing: 4px;
+                Text {
+                    text: root.loading-title;
+                    color: Theme.accent;
+                    font-size: Theme.font-size-body;
+                    overflow: elide;
+                }
+                ProgressIndicator {
+                    indeterminate: true;
+                }
+            }
+            if root.loading-title == "" && root.active-game-title != "": Text {
                 text: "Loaded: " + root.active-game-title;
-                color: Palette.foreground;
+                color: Theme.foreground;
+                font-size: Theme.font-size-body;
                 overflow: elide;
             }
-            Button {
-                text: "Previous Page";
-                enabled: !root.busy && root.has-previous-page;
-                clicked => { root.page-requested(root.page-index - 1); }
-            }
-            Button {
-                text: "Next Page";
-                enabled: !root.busy && root.has-next-page;
-                clicked => { root.page-requested(root.page-index + 1); }
-            }
-            Button {
-                text: "Open Game";
-                enabled: !root.busy && root.selected-row >= 0;
-                clicked => { root.activate-selected(); }
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    horizontal-stretch: 1;
+                    text: "‹ Prev";
+                    accessible-label: "Previous Page";
+                    enabled: !root.busy && root.has-previous-page;
+                    clicked => { root.page-requested(root.page-index - 1); }
+                }
+                Button {
+                    horizontal-stretch: 1;
+                    text: "Next ›";
+                    accessible-label: "Next Page";
+                    enabled: !root.busy && root.has-next-page;
+                    clicked => { root.page-requested(root.page-index + 1); }
+                }
+                Button {
+                    horizontal-stretch: 1;
+                    text: "Open";
+                    accessible-label: "Open Game";
+                    enabled: !root.busy && root.selected-row >= 0;
+                    clicked => { root.activate-selected(); }
+                }
             }
         }
     }

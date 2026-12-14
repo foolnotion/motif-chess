@@ -311,17 +311,26 @@ auto postings_filtered_opening_stats(game_store const& store,
                                      postings_segment_set const& postings,
                                      zobrist_hash const root_hash,
                                      std::vector<game_id> allowed_game_ids,
-                                     bool const global_child_frequency = false) -> result<std::vector<opening_stat_agg_row>>
+                                     bool const global_child_frequency = false,
+                                     work_progress* const progress = nullptr) -> result<std::vector<opening_stat_agg_row>>
 {
     std::ranges::sort(allowed_game_ids);
     auto occurrences = postings.occurrences(root_hash);
     if (!occurrences) {
         return tl::unexpected {occurrences.error()};
     }
-    auto contexts = store.get_game_contexts(allowed_game_ids);
+    if (progress != nullptr) {
+        progress->begin(work_phase::reading_games, allowed_game_ids.size());
+    }
+    auto contexts = store.get_game_contexts(allowed_game_ids, progress);
     if (!contexts) {
         return tl::unexpected {contexts.error()};
     }
+    if (progress != nullptr) {
+        progress->begin(work_phase::replaying_moves, occurrences->size());
+    }
+    constexpr auto progress_stride = std::size_t {1024};
+    auto replayed = std::size_t {0};
 
     using edge_key = std::pair<std::uint16_t, zobrist_hash>;
 
@@ -333,6 +342,9 @@ auto postings_filtered_opening_stats(game_store const& store,
 
     auto direct_contributions = std::map<std::tuple<game_id, std::uint16_t, zobrist_hash>, direct_contribution> {};
     for (auto const& occurrence : *occurrences) {
+        if (progress != nullptr && ++replayed % progress_stride == 0U) {
+            progress->advance(progress_stride);
+        }
         if (!std::ranges::binary_search(allowed_game_ids, occurrence.game_id)) {
             continue;
         }
@@ -384,14 +396,23 @@ auto postings_filtered_opening_stats(game_store const& store,
 
     auto child_game_counts = std::map<zobrist_hash, std::uint32_t> {};
     if (global_child_frequency) {
+        if (progress != nullptr) {
+            progress->begin(work_phase::counting_positions, child_hashes.size());
+        }
         for (auto const child_hash : child_hashes) {
             auto summary = postings.summary(child_hash);
             if (!summary) {
                 return tl::unexpected {summary.error()};
             }
             child_game_counts[child_hash] = summary->value_or(position_postings_summary {}).distinct_game_count;
+            if (progress != nullptr) {
+                progress->advance();
+            }
         }
     } else {
+        if (progress != nullptr) {
+            progress->begin(work_phase::counting_positions, contexts->size());
+        }
         for (auto const& [game_key, context] : *contexts) {
             auto board = motif::chess::board {};
             auto visited = std::set<zobrist_hash> {zobrist_hash {board.hash()}};
@@ -403,6 +424,9 @@ auto postings_filtered_opening_stats(game_store const& store,
                 if (visited.contains(child_hash)) {
                     ++child_game_counts[child_hash];
                 }
+            }
+            if (progress != nullptr) {
+                progress->advance();
             }
         }
     }
@@ -4417,7 +4441,8 @@ auto database_manager::query_elo_distribution(zobrist_hash const hash, search_fi
     return postings_elo_distribution(*store_, reader, hash, std::move(*filtered_ids_res), bucket_width);
 }
 
-auto database_manager::query_unfiltered_opening_stats(zobrist_hash const hash) const -> result<std::vector<opening_stat_agg_row>>
+auto database_manager::query_unfiltered_opening_stats(zobrist_hash const hash, work_progress* const progress) const
+    -> result<std::vector<opening_stat_agg_row>>
 {
     auto const lock = std::scoped_lock {generation_mutex_};
     if (!store_) {
@@ -4439,7 +4464,7 @@ auto database_manager::query_unfiltered_opening_stats(zobrist_hash const hash) c
         if (!game_ids) {
             return tl::unexpected {game_ids.error()};
         }
-        return postings_filtered_opening_stats(*store_, postings, hash, std::move(*game_ids), /*global_child_frequency=*/true);
+        return postings_filtered_opening_stats(*store_, postings, hash, std::move(*game_ids), /*global_child_frequency=*/true, progress);
     };
     if (!coverage->tree_usable || !composite_tree_) {
         return exact_postings();
@@ -4486,8 +4511,9 @@ auto database_manager::query_unfiltered_opening_stats(zobrist_hash const hash) c
     return from_tree();
 }
 
-auto database_manager::query_filtered_opening_stats(zobrist_hash const hash, std::vector<game_id> const& game_ids) const
-    -> result<std::vector<opening_stat_agg_row>>
+auto database_manager::query_filtered_opening_stats(zobrist_hash const hash,
+                                                    std::vector<game_id> const& game_ids,
+                                                    work_progress* const progress) const -> result<std::vector<opening_stat_agg_row>>
 {
     auto const lock = std::scoped_lock {generation_mutex_};
     if (!store_) {
@@ -4497,7 +4523,7 @@ auto database_manager::query_filtered_opening_stats(zobrist_hash const hash, std
     if (!postings) {
         return tl::unexpected {postings.error()};
     }
-    return postings_filtered_opening_stats(*store_, **postings, hash, game_ids);
+    return postings_filtered_opening_stats(*store_, **postings, hash, game_ids, /*global_child_frequency=*/false, progress);
 }
 
 auto database_manager::query_tree_slice(zobrist_hash const root_hash,

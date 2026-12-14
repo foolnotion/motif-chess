@@ -53,6 +53,9 @@ enum class square_highlight : std::uint8_t
 // expected to be empty until a future story adds that storage.
 struct board_state
 {
+    // True only when a game is loaded. An unloaded presenter still carries the
+    // standard starting position in fen/square_pieces for display, but has no
+    // game identity, names, or moves, and rejects square selection.
     bool loaded {false};
     motif::db::game_id game_id {};
     std::string fen;

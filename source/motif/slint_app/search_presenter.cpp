@@ -26,7 +26,40 @@ auto has_metadata_filter(motif::db::search_filter const& filter) -> bool
         || filter.max_elo.has_value();
 }
 
+// The ratio of the current step alone: items done out of items the step will
+// process. A step with nothing to count has no ratio.
+auto counted(motif::db::work_snapshot const& snapshot, std::string label) -> search_progress_view
+{
+    if (snapshot.total == 0U) {
+        return search_progress_view {.fraction = std::nullopt, .label = std::move(label)};
+    }
+    auto const done = static_cast<double>(snapshot.completed) / static_cast<double>(snapshot.total);
+    return search_progress_view {.fraction = std::clamp(done, 0.0, 1.0), .label = std::move(label)};
+}
+
 }  // namespace
+
+auto describe_search_progress(motif::db::work_snapshot const& snapshot) -> search_progress_view
+{
+    using motif::db::work_phase;
+    switch (snapshot.phase) {
+        case work_phase::idle:
+            return {};
+        case work_phase::finding_games:
+            return search_progress_view {.fraction = std::nullopt, .label = "Finding games"};
+        case work_phase::applying_filters:
+            return search_progress_view {.fraction = std::nullopt, .label = "Applying filters"};
+        case work_phase::reading_games:
+            return counted(snapshot, "Reading games");
+        case work_phase::replaying_moves:
+            return counted(snapshot, "Replaying moves");
+        case work_phase::counting_positions:
+            return counted(snapshot, "Counting continuations");
+        case work_phase::finishing:
+            return search_progress_view {.fraction = std::nullopt, .label = "Preparing results"};
+    }
+    return {};
+}
 
 search_presenter::search_presenter(motif::db::database_manager& database)
     : database_(&database)
@@ -72,19 +105,28 @@ auto search_presenter::search(motif::db::zobrist_hash const hash, motif::db::sea
         return std::optional<search_query> {std::nullopt};
     }
 
+    // The previous page stays in place while the query runs: the panel keeps
+    // showing it, labeled as previous, with a progress indicator instead of
+    // blanking, and the next accepted completion (result or error) replaces it
+    // wholesale. active_filter therefore keeps describing the displayed page;
+    // the in-flight filter waits in pending_filter.
     ++state_.query_generation;
-    state_.matches.clear();
-    state_.total_matches = 0;
-    state_.page_index = 0;
-    state_.has_previous_page = false;
-    state_.has_next_page = false;
-    state_.continuations.clear();
-    state_.total_games = 0;
-    state_.active_filter = filter;
+    state_.pending_filter = filter;
     state_.error_text.clear();
     state_.searching = true;
     state_.current_hash = hash;
-    return std::optional<search_query> {search_query {.generation = state_.query_generation, .hash = hash, .filter = std::move(filter)}};
+    active_progress_ = std::make_shared<motif::db::work_progress>();
+    active_progress_->begin(motif::db::work_phase::finding_games);
+    return std::optional<search_query> {
+        search_query {.generation = state_.query_generation, .hash = hash, .filter = std::move(filter), .progress = active_progress_}};
+}
+
+auto search_presenter::progress() const -> search_progress_view
+{
+    if (!active_progress_) {
+        return {};
+    }
+    return describe_search_progress(active_progress_->snapshot());
 }
 
 auto search_presenter::execute_query(search_query const& query) const -> search_result<search_page>
@@ -96,6 +138,10 @@ auto search_presenter::execute_query(search_query const& query) const -> search_
     // is read inside the same scope, so it names exactly the data read here.
     auto const generation_scope = database_->lock_generation();
     auto const revision = database_->data_revision();
+    auto* const progress = query.progress.get();
+    if (progress != nullptr) {
+        progress->begin(motif::db::work_phase::finding_games);
+    }
     auto games_result = database_->find_games(query.filter);
     if (!games_result) {
         return tl::unexpected {from_database_error(games_result.error())};
@@ -131,7 +177,7 @@ auto search_presenter::execute_query(search_query const& query) const -> search_
         matches.push_back(search_match {.game = std::move(entry), .ply = found->ply});
     }
 
-    auto stats_result = motif::search::opening_stats::query(*database_, query.hash, query.filter);
+    auto stats_result = motif::search::opening_stats::query(*database_, query.hash, query.filter, progress);
     if (!stats_result) {
         return tl::unexpected {from_search_error(stats_result.error())};
     }
@@ -156,6 +202,7 @@ auto search_presenter::apply_query(search_page page) -> search_result<bool>
         starting_position_cache_ = page;
     }
     state_.current_hash = page.hash;
+    active_progress_.reset();
     auto const next_offset = page.filter.offset + page.matches.size();
     state_.matches = std::move(page.matches);
     state_.total_matches = page.total_matches;
@@ -180,6 +227,17 @@ auto search_presenter::apply_query_error(std::uint64_t const generation, search_
     if (generation != state_.query_generation) {
         return false;
     }
+    active_progress_.reset();
+    // Rows from the previous query describe a different position or page, so
+    // a failed query must not leave them looking current.
+    state_.matches.clear();
+    state_.total_matches = 0;
+    state_.page_index = 0;
+    state_.has_previous_page = false;
+    state_.has_next_page = false;
+    state_.continuations.clear();
+    state_.total_games = 0;
+    state_.active_filter = std::move(state_.pending_filter);
     state_.searching = false;
     state_.error_text = std::move(query_error.message);
     return true;

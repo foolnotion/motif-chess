@@ -774,12 +774,14 @@ auto game_store::get(game_id const game_key) const -> result<game>
     return out;
 }
 
-auto game_store::get_game_contexts(std::vector<game_id> const& game_ids) -> result<gtl::flat_hash_map<game_id, game_context>>
+auto game_store::get_game_contexts(std::vector<game_id> const& game_ids, work_progress* const progress)
+    -> result<gtl::flat_hash_map<game_id, game_context>>
 {
-    return const_cast<game_store const&>(*this).get_game_contexts(game_ids);
+    return const_cast<game_store const&>(*this).get_game_contexts(game_ids, progress);
 }
 
-auto game_store::get_game_contexts(std::vector<game_id> const& game_ids) const -> result<gtl::flat_hash_map<game_id, game_context>>
+auto game_store::get_game_contexts(std::vector<game_id> const& game_ids, work_progress* const progress) const
+    -> result<gtl::flat_hash_map<game_id, game_context>>
 {
     auto out = gtl::flat_hash_map<game_id, game_context> {};
     if (game_ids.empty()) {
@@ -855,6 +857,9 @@ auto game_store::get_game_contexts(std::vector<game_id> const& game_ids) const -
 
         if (step_rc != SQLITE_DONE) {
             return tl::unexpected {error {error_code::io_failure, sqlite3_errmsg(db_)}};
+        }
+        if (progress != nullptr) {
+            progress->advance(batch_count);
         }
     }
 

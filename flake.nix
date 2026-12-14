@@ -44,7 +44,17 @@
           };
           inherit (pkgs.llvmPackages_21) stdenv;
           mkShell = pkgs.mkShell.override { inherit stdenv; };
-          slint-with-mcp = pkgs.slint.overrideAttrs (old: {
+          slint = pkgs.slint.overrideAttrs (old: {
+            cmakeFlags = (old.cmakeFlags or [ ]) ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              "-DSLINT_FEATURE_RENDERER_FEMTOVG=OFF"
+              "-DSLINT_FEATURE_RENDERER_SOFTWARE=ON"
+            ];
+          });
+          native-dialog = pkgs.nativefiledialog-extended.overrideAttrs (old: {
+            cmakeFlags = (old.cmakeFlags or [ ]) ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ "-DNFD_PORTAL=ON" ];
+            buildInputs = (old.buildInputs or [ ]) ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.dbus ];
+          });
+          slint-with-mcp = slint.overrideAttrs (old: {
             cmakeFlags = (old.cmakeFlags or [ ]) ++ [
               "-DSLINT_FEATURE_MCP=ON"
               "-DSLINT_FEATURE_SYSTEM_TESTING=ON"
@@ -165,7 +175,7 @@
               ];
             buildInputs =
               old.buildInputs
-              ++ pkgs.lib.optionals (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin) [ pkgs.slint ];
+              ++ pkgs.lib.optionals (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin) [ slint native-dialog ];
           });
 
           packages.app-mcp = packages.default.overrideAttrs (old: {
@@ -177,11 +187,12 @@
               ];
             buildInputs =
               old.buildInputs
-              ++ pkgs.lib.optionals (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin) [ slint-with-mcp ];
+              ++ pkgs.lib.optionals (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin) [ slint-with-mcp native-dialog ];
           });
 
           devShells.default = mkShell {
             name = "motif-chess-dev";
+
 
             nativeBuildInputs =
               packages.app-mcp.nativeBuildInputs

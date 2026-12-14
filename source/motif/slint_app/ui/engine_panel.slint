@@ -1,0 +1,159 @@
+import { Button, ComboBox, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// One principal variation. The score is already from White's point of view and
+// the moves already numbered; this file only renders what engine_presenter built.
+export struct EngineLineRow {
+    multipv: int,
+    depth: int,
+    score: string,
+    moves: string,
+}
+
+// State and requests of the engine panel. A global rather than a set of
+// properties on the window so the panel needs nothing forwarded by its host:
+// engine_controller.hpp fills it and handles its callbacks.
+export global EngineState {
+    in property <[EngineLineRow]> lines;
+    in property <[string]> engines;
+    // Two-way bound to the combo boxes, so the host's updates and the user's choices stay in step.
+    in-out property <int> selected-engine: -1;
+    // Index into the line-count choices: one less than the number of lines.
+    in-out property <int> multipv-index: 0;
+    in property <bool> analyzing: false;
+    in property <string> status;
+    in property <string> summary;
+    in property <string> error-text;
+    callback toggle-requested();
+    callback engine-selected(int);
+    callback multipv-selected(int);
+    callback add-engine-requested();
+    callback remove-engine-requested();
+}
+
+// Continuous analysis of the board position by a UCI engine: an engine picker,
+// start/stop, the number of lines, and the engine's best variations.
+export component EngineAnalysisPanel inherits Rectangle {
+    background: Theme.background;
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 6px;
+            Button {
+                text: EngineState.analyzing ? "Stop" : "Start";
+                enabled: EngineState.analyzing || EngineState.engines.length > 0;
+                primary: !EngineState.analyzing;
+                clicked => { EngineState.toggle-requested(); }
+            }
+            ComboBox {
+                horizontal-stretch: 1;
+                min-width: 90px;
+                model: EngineState.engines;
+                current-index <=> EngineState.selected-engine;
+                enabled: EngineState.engines.length > 0;
+                selected(value) => { EngineState.engine-selected(self.current-index); }
+            }
+            ComboBox {
+                min-width: 56px;
+                model: ["1", "2", "3", "4", "5"];
+                current-index <=> EngineState.multipv-index;
+                accessible-description: "Number of lines";
+                selected(value) => { EngineState.multipv-selected(self.current-index + 1); }
+            }
+            Button {
+                text: "Add…";
+                clicked => { EngineState.add-engine-requested(); }
+            }
+            Button {
+                text: "Remove";
+                enabled: EngineState.selected-engine >= 0;
+                clicked => { EngineState.remove-engine-requested(); }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: EngineState.status;
+                color: Theme.foreground;
+                font-size: Theme.font-size-caption;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: EngineState.summary;
+                color: Theme.foreground-muted;
+                font-size: Theme.font-size-caption;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        if EngineState.error-text != "": Rectangle {
+            border-radius: 3px;
+            background: Theme.selection-background;
+            VerticalLayout {
+                padding: 4px;
+                padding-left: 6px;
+                padding-right: 6px;
+                Text {
+                    text: EngineState.error-text;
+                    color: Theme.selection-foreground;
+                    font-size: Theme.font-size-caption;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        if EngineState.lines.length == 0: Text {
+            vertical-stretch: 1;
+            text: EngineState.engines.length == 0 ? "Add a UCI engine such as Stockfish to analyze positions."
+                : (EngineState.analyzing ? "Waiting for the engine…" : "Press Start to analyze the current position.");
+            color: Theme.foreground-muted;
+            font-size: Theme.font-size-body;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+
+        if EngineState.lines.length > 0: ListView {
+            vertical-stretch: 1;
+            for line in EngineState.lines: Rectangle {
+                height: 24px;
+                background: line.multipv == 1 ? Theme.surface : transparent;
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 8px;
+                    Text {
+                        width: 56px;
+                        text: line.score;
+                        color: Theme.foreground;
+                        font-size: Theme.font-size-body;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        width: 28px;
+                        text: line.depth;
+                        color: Theme.foreground-muted;
+                        font-size: Theme.font-size-caption;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: line.moves;
+                        color: Theme.foreground;
+                        font-size: Theme.font-size-body;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

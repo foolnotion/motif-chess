@@ -1,4 +1,5 @@
-import { Button, CheckBox, ListView, Palette } from "std-widgets.slint";
+import { Button, CheckBox, ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 
 export struct SearchMatchRow {
     white: string,
@@ -25,12 +26,61 @@ export struct ContinuationRow {
     opening-name: string,
 }
 
-component ColumnHeader inherits Text {
-    color: Palette.alternate-foreground;
-    font-size: 10px;
-    font-weight: 600;
-    vertical-alignment: center;
-    overflow: elide;
+component ContinuationHeader inherits Rectangle {
+    in property <string> title;
+    in-out property <length> column-width;
+    width: root.column-width;
+    background: Theme.surface;
+    Text {
+        x: 5px;
+        width: parent.width - 10px;
+        height: parent.height;
+        text: root.title;
+        color: Theme.foreground-muted;
+        font-size: Theme.font-size-caption;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TouchArea {
+        property <length> start-x;
+        property <length> start-width;
+        x: parent.width - 10px;
+        width: 10px;
+        mouse-cursor: col-resize;
+        accessible-role: slider;
+        accessible-label: "Resize " + root.title + " column";
+        changed pressed => {
+            if (self.pressed) {
+                self.start-x = self.mouse-x;
+                self.start-width = root.column-width;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.column-width = max(40px, min(600px, self.start-width + self.mouse-x - self.start-x));
+            }
+        }
+    }
+}
+
+component ContinuationCell inherits Rectangle {
+    in property <string> text;
+    in property <color> foreground;
+    in property <bool> right-aligned;
+    in property <bool> emphasized;
+    Text {
+        x: 5px;
+        width: max(0px, parent.width - 10px);
+        height: parent.height;
+        text: root.text;
+        color: root.foreground;
+        font-size: Theme.font-size-body;
+        font-weight: root.emphasized ? 600 : 400;
+        horizontal-alignment: root.right-aligned ? right : left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
 }
 
 // Renders the current-position matching-games list and continuation
@@ -49,6 +99,12 @@ export component PositionSearchPanel inherits Rectangle {
     in property <int> total-games;
     in property <string> active-filter-summary;
     in property <bool> searching;
+    // Items done out of items to do in the current step, 0 to 1, or -1 while
+    // the step cannot say how much work it has. It restarts at 0 when the next
+    // counted step begins and is not a share of the whole search;
+    // search-progress-label names the step in plain words ("Reading games").
+    in property <float> search-progress: -1;
+    in property <string> search-progress-label;
     in property <bool> auto-search: true;
     in property <bool> interaction-enabled: true;
     in-out property <int> focused-match-index: -1;
@@ -63,35 +119,82 @@ export component PositionSearchPanel inherits Rectangle {
     // rendered, letting Enter/activation load the wrong game.
     changed matches => {
         root.focused-match-index = -1;
+        root.last-click-row = -1;
     }
 
-    background: Palette.background;
+    // A double click is recognized here, the same way the games list does
+    // it, so both lists open a game identically: a click selects, a second
+    // click on the same row within half a second opens.
+    property <int> last-click-row: -1;
+    property <duration> last-click-time;
+    property <string> searching-text: root.search-progress-label == "" ? "Searching…" : root.search-progress-label + (root.search-progress >= 0 ? " " + Math.round(root.search-progress * 100) + "%" : "…");
 
+    // Continuation table geometry and bar colors. White, draw and black
+    // segments read as the pieces' own colors in both schemes.
+    property <length> table-move-width: 60px;
+    property <length> table-games-width: 90px;
+    property <length> table-direct-width: 90px;
+    property <length> table-share-width: 75px;
+    property <length> table-result-width: 110px;
+    property <length> table-score-width: 65px;
+    property <length> table-elo-width: 105px;
+    property <length> table-opening-width: 180px;
+    property <length> table-width: root.table-move-width + root.table-games-width + root.table-direct-width
+        + root.table-share-width + root.table-result-width + root.table-score-width + root.table-elo-width + root.table-opening-width;
+    property <color> result-white: Theme.dark ? #d5d9dd : #ffffff;
+    property <color> result-draw: Theme.dark ? #78818b : #a7aeb5;
+    property <color> result-black: Theme.dark ? #3b424a : #3d444b;
+
+    pure function fraction(part: int, whole: int) -> float {
+        return whole <= 0 ? 0 : part / whole;
+    }
+    pure function percent(part: int, whole: int) -> int {
+        return Math.round(root.fraction(part, whole) * 100);
+    }
+    // White's expected score, a win counting 1 and a draw one half, as a
+    // percentage of the decided-or-drawn games; "-" when no game has a result.
+    pure function score-text(white: int, draws: int, black: int) -> string {
+        return white + draws + black <= 0 ? "-" : Math.round((white + draws * 0.5) * 100 / (white + draws + black)) + "%";
+    }
+
+    function row-clicked(index: int) {
+        root.focused-match-index = index;
+        if (index == root.last-click-row && animation-tick() - root.last-click-time <= 500ms) {
+            root.last-click-row = -1;
+            root.match-activated(index);
+        } else {
+            root.last-click-row = index;
+            root.last-click-time = animation-tick();
+        }
+    }
+
+    background: Theme.background;
+
+    // Rows are stacked lines rather than fixed horizontal columns so the
+    // panel fits a narrow sidebar (about 220-320px). The layout is not
+    // switched on root.width, which would feed back into this component's
+    // size and form a binding loop with the parent's allocation.
     VerticalLayout {
         padding: 10px;
         spacing: 6px;
 
+        // The dock tab already names this panel, so no title row: the saved
+        // height goes to the results lists, continuations most of all.
         HorizontalLayout {
             spacing: 8px;
-            Text {
-                text: "Position Search";
-                color: Palette.foreground;
-                font-weight: 700;
-                font-size: 15px;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-            if root.searching: Text {
-                text: "Searching…";
-                color: Palette.alternate-foreground;
-                font-size: 11px;
-                vertical-alignment: center;
-            }
             CheckBox {
+                horizontal-stretch: 1;
                 text: "Auto-search";
                 checked: root.auto-search;
                 enabled: root.interaction-enabled;
                 toggled => { root.auto-search-toggled(self.checked); }
+            }
+            if root.searching: Text {
+                text: root.searching-text;
+                color: Theme.foreground-muted;
+                font-size: Theme.font-size-caption;
+                vertical-alignment: center;
+                overflow: elide;
             }
             Button {
                 text: "Search";
@@ -100,43 +203,80 @@ export component PositionSearchPanel inherits Rectangle {
             }
         }
 
+        // Always mounted so starting or finishing a search never reflows the
+        // lists. The previous results stay fully visible underneath. While the
+        // backend reports counted work the accent fills to that fraction; in a
+        // step with no count a short segment sweeps instead. animation-tick()
+        // is read only inside the sweeping segment, so nothing repaints when
+        // idle or when the bar is determinate.
+        progress-track := Rectangle {
+            vertical-stretch: 0;
+            height: 3px;
+            clip: true;
+            background: root.searching ? Theme.border : transparent;
+            accessible-role: progress-indicator;
+            accessible-label: root.searching ? root.searching-text : "";
+            if root.searching && root.search-progress >= 0: Rectangle {
+                width: progress-track.width * Math.min(root.search-progress, 1);
+                height: parent.height;
+                background: Theme.accent;
+                animate width { duration: 150ms; easing: ease-out; }
+            }
+            if root.searching && root.search-progress < 0: Rectangle {
+                width: progress-track.width * 0.3;
+                height: parent.height;
+                x: (progress-track.width * 1.3) * Math.mod(animation-tick() / 1.4s, 1) - self.width;
+                background: Theme.accent;
+            }
+        }
+
         if root.active-filter-summary != "": Text {
-            text: "Active filters: " + root.active-filter-summary;
-            color: Palette.alternate-foreground;
-            font-size: 11px;
+            text: (root.searching ? "Previous filters: " : "Active filters: ") + root.active-filter-summary;
+            color: Theme.foreground-muted;
+            font-size: Theme.font-size-caption;
             overflow: elide;
         }
 
-        if !root.has-database: Text { text: "No database open"; color: Palette.alternate-foreground; }
+        if !root.has-database: Text { text: "No database open"; color: Theme.foreground-muted; }
 
         if root.has-database: VerticalLayout {
             vertical-stretch: 1;
             spacing: 6px;
 
-            Text { text: "Matching Games (" + root.total-matches + ")"; color: Palette.foreground; font-weight: 600; font-size: 12px; }
-            if root.searching: Text { text: "Searching…"; color: Palette.alternate-foreground; font-size: 12px; }
-            if !root.searching && root.matches.length == 0: Text { text: "No matching games"; color: Palette.alternate-foreground; font-size: 12px; }
-            if root.matches.length > 0: VerticalLayout {
-                spacing: 2px;
-                HorizontalLayout {
-                    spacing: 6px;
-                    padding-left: 4px;
-                    ColumnHeader { width: 44px; text: "Ply"; }
-                    ColumnHeader { width: 46px; text: "Result"; }
-                    ColumnHeader { horizontal-stretch: 1; text: "Players / Event"; }
-                    ColumnHeader { width: 64px; text: "ECO"; }
-                    ColumnHeader { width: 62px; text: "Date"; }
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Matching Games (" + root.total-matches + ")";
+                    color: root.searching && root.matches.length > 0 ? Theme.foreground-muted : Theme.foreground;
+                    font-weight: 600;
+                    font-size: Theme.font-size-body;
+                    overflow: elide;
                 }
+                if root.searching && root.matches.length > 0: Text {
+                    text: "previous results";
+                    color: Theme.accent;
+                    font-size: Theme.font-size-caption;
+                    vertical-alignment: center;
+                }
+            }
+            if root.searching && root.matches.length == 0: Text { text: root.searching-text; color: Theme.foreground-muted; font-size: Theme.font-size-body; }
+            if !root.searching && root.matches.length == 0: Text { text: "No matching games"; color: Theme.foreground-muted; font-size: Theme.font-size-body; }
+            if root.matches.length > 0: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 2px;
                 Rectangle {
-                    height: 130px;
+                    min-height: 70px;
+                    preferred-height: 130px;
+                    vertical-stretch: 1;
                     border-width: 1px;
-                    border-color: Palette.border;
+                    border-color: Theme.border;
                     ListView {
                         for row[index] in root.matches: row-scope := FocusScope {
-                            height: 26px;
+                            height: 46px;
                             focus-on-tab-navigation: root.interaction-enabled;
                             accessible-role: list-item;
-                            accessible-label: row.white + " vs " + row.black + ", " + row.result + ", ply " + row.ply;
+                            accessible-label: row.white + " vs " + row.black + ", " + row.result + ", ply " + row.ply + (root.searching ? ", previous result" : "");
                             accessible-action-default => {
                                 if (root.interaction-enabled) {
                                     root.match-activated(index);
@@ -154,55 +294,47 @@ export component PositionSearchPanel inherits Rectangle {
                                     root.focused-match-index = root.focused-match-index + 1;
                                     return accept;
                                 }
-                                if (event.text == "\n" || event.text == " ") {
+                                if (event.text == Key.Return) {
                                     root.match-activated(root.focused-match-index < 0 ? index : root.focused-match-index);
                                     return accept;
                                 }
                                 return reject;
                             }
                             Rectangle {
-                                background: row-scope.has-focus || root.focused-match-index == index ? Palette.selection-background : (Math.mod(index, 2) == 0 ? Palette.alternate-background : Palette.background);
-                                border-width: row-scope.has-focus ? 1px : 0px;
-                                border-color: Palette.selection-foreground;
-                                HorizontalLayout {
+                                // Selection is a tint only, as in the games list.
+                                background: row-scope.has-focus || root.focused-match-index == index ? Theme.selection-background : (Math.mod(index, 2) == 0 ? Theme.surface : Theme.background);
+                                VerticalLayout {
                                     padding-left: 4px;
                                     padding-right: 4px;
-                                    spacing: 6px;
-                                    Text {
-                                        width: 44px;
-                                        text: "Ply " + row.ply;
-                                        color: Palette.alternate-foreground;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
+                                    padding-top: 2px;
+                                    padding-bottom: 2px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "Ply " + row.ply;
+                                            color: Theme.foreground-muted;
+                                            font-size: Theme.font-size-caption;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: row.result;
+                                            color: Theme.accent;
+                                            font-size: Theme.font-size-caption;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: row.eco + " · " + row.date;
+                                            color: Theme.foreground-muted;
+                                            font-size: Theme.font-size-caption;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
                                     }
                                     Text {
-                                        width: 46px;
-                                        text: row.result;
-                                        color: Palette.accent-foreground;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                    }
-                                    Text {
-                                        horizontal-stretch: 1;
                                         text: row.white + " (" + row.white-elo + ") – " + row.black + " (" + row.black-elo + ") · " + row.event;
-                                        color: Palette.foreground;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        width: 64px;
-                                        text: row.eco;
-                                        color: Palette.alternate-foreground;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        width: 62px;
-                                        text: row.date;
-                                        color: Palette.alternate-foreground;
-                                        font-size: 11px;
+                                        color: root.focused-match-index == index ? Theme.selection-foreground : Theme.foreground;
+                                        font-size: Theme.font-size-body;
                                         vertical-alignment: center;
                                         overflow: elide;
                                     }
@@ -210,10 +342,9 @@ export component PositionSearchPanel inherits Rectangle {
                                 TouchArea {
                                     enabled: root.interaction-enabled;
                                     clicked => {
-                                        root.focused-match-index = index;
                                         row-scope.focus();
+                                        root.row-clicked(index);
                                     }
-                                    double-clicked => { root.match-activated(index); }
                                 }
                             }
                         }
@@ -229,8 +360,8 @@ export component PositionSearchPanel inherits Rectangle {
                     }
                     Text {
                         text: "Page " + (root.page-index + 1);
-                        color: Palette.alternate-foreground;
-                        font-size: 11px;
+                        color: Theme.foreground-muted;
+                        font-size: Theme.font-size-caption;
                         vertical-alignment: center;
                     }
                     Button {
@@ -241,46 +372,118 @@ export component PositionSearchPanel inherits Rectangle {
                 }
             }
 
-            Text { text: "Continuations (" + root.total-games + " games)"; color: Palette.foreground; font-weight: 600; font-size: 12px; }
-            if root.searching: Text { text: "Searching…"; color: Palette.alternate-foreground; font-size: 12px; }
-            if !root.searching && root.continuations.length == 0: Text { text: "No continuations"; color: Palette.alternate-foreground; font-size: 12px; }
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Continuations (" + root.total-games + " games)";
+                    color: root.searching && root.continuations.length > 0 ? Theme.foreground-muted : Theme.foreground;
+                    font-weight: 600;
+                    font-size: Theme.font-size-body;
+                    overflow: elide;
+                }
+                if root.searching && root.continuations.length > 0: Text {
+                    text: "previous results";
+                    color: Theme.accent;
+                    font-size: Theme.font-size-caption;
+                    vertical-alignment: center;
+                }
+            }
+            if root.searching && root.continuations.length == 0: Text { text: root.searching-text; color: Theme.foreground-muted; font-size: Theme.font-size-body; }
+            if !root.searching && root.continuations.length == 0: Text { text: "No continuations"; color: Theme.foreground-muted; font-size: Theme.font-size-body; }
             if root.continuations.length > 0: VerticalLayout {
-                spacing: 2px;
-                vertical-stretch: 1;
-                HorizontalLayout {
-                    spacing: 6px;
-                    padding-left: 4px;
-                    ColumnHeader { width: 44px; text: "SAN"; }
-                    ColumnHeader { width: 40px; text: "Games"; }
-                    ColumnHeader { width: 38px; text: "Direct"; }
-                    ColumnHeader { width: 64px; text: "W/D/L"; }
-                    ColumnHeader { width: 54px; text: "Elo W/B"; }
-                    ColumnHeader { horizontal-stretch: 1; text: "ECO / Opening"; }
+                spacing: 0px;
+                vertical-stretch: 2;
+
+                // The header follows the list's horizontal scroll; its resize
+                // handles and the cells below use the same column widths.
+                Rectangle {
+                    height: 26px;
+                    clip: true;
+                    background: Theme.surface;
+                    Rectangle {
+                        x: continuation-list.viewport-x;
+                        width: root.table-width;
+                        height: parent.height;
+                        HorizontalLayout {
+                            spacing: 0px;
+                            ContinuationHeader { title: "Move"; column-width <=> root.table-move-width; }
+                            ContinuationHeader { title: "Games"; column-width <=> root.table-games-width; }
+                            ContinuationHeader { title: "Direct"; column-width <=> root.table-direct-width; }
+                            ContinuationHeader { title: "Share"; column-width <=> root.table-share-width; }
+                            ContinuationHeader { title: "W / D / B"; column-width <=> root.table-result-width; }
+                            ContinuationHeader { title: "Score"; column-width <=> root.table-score-width; }
+                            ContinuationHeader { title: "Avg Elo"; column-width <=> root.table-elo-width; }
+                            ContinuationHeader { title: "Opening"; column-width <=> root.table-opening-width; }
+                        }
+                    }
                 }
                 Rectangle {
+                    min-height: 90px;
                     vertical-stretch: 1;
                     border-width: 1px;
-                    border-color: Palette.border;
-                    ListView {
+                    border-color: Theme.border;
+                    continuation-list := ListView {
+                        viewport-width: max(self.width, root.table-width);
                         for row[index] in root.continuations: Rectangle {
-                            height: 26px;
-                            background: Math.mod(index, 2) == 0 ? Palette.alternate-background : Palette.background;
+                            width: root.table-width;
+                            height: 24px;
+                            background: Math.mod(index, 2) == 0 ? Theme.surface : Theme.background;
+                            accessible-role: list-item;
+                            accessible-label: row.san + ", " + row.frequency + " games, " + root.percent(row.frequency, root.total-games) + "% of position, white " + root.percent(row.white-wins, row.white-wins + row.draws + row.black-wins) + "%, draws " + root.percent(row.draws, row.white-wins + row.draws + row.black-wins) + "%, black " + root.percent(row.black-wins, row.white-wins + row.draws + row.black-wins) + "%, " + row.eco + " " + row.opening-name;
                             HorizontalLayout {
-                                padding-left: 4px;
-                                padding-right: 4px;
-                                spacing: 6px;
-                                Text { width: 44px; text: "  " + row.san; color: Palette.foreground; font-size: 11px; vertical-alignment: center; }
-                                Text { width: 40px; text: row.frequency; color: Palette.alternate-foreground; font-size: 11px; vertical-alignment: center; }
-                                Text { width: 38px; text: row.direct-frequency; color: Palette.alternate-foreground; font-size: 11px; vertical-alignment: center; }
-                                Text { width: 64px; text: row.white-wins + "/" + row.draws + "/" + row.black-wins; color: Palette.alternate-foreground; font-size: 11px; vertical-alignment: center; }
-                                Text { width: 54px; text: row.white-elo + "/" + row.black-elo; color: Palette.alternate-foreground; font-size: 11px; vertical-alignment: center; }
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: row.eco + " " + row.opening-name;
-                                    color: Palette.alternate-foreground;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                    overflow: elide;
+                                spacing: 0px;
+                                ContinuationCell { width: root.table-move-width; text: row.san; foreground: Theme.foreground; emphasized: true; }
+                                ContinuationCell { width: root.table-games-width; text: row.frequency; foreground: Theme.foreground; right-aligned: true; }
+                                ContinuationCell { width: root.table-direct-width; text: row.direct-frequency; foreground: Theme.foreground-muted; right-aligned: true; }
+                                // Share of every game at this position that continues with this move.
+                                Rectangle {
+                                    width: root.table-share-width;
+                                    Rectangle {
+                                        height: 8px;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        background: Theme.background;
+                                        clip: true;
+                                        Rectangle {
+                                            x: 0px;
+                                            width: parent.width * Math.min(1, Math.max(0, root.fraction(row.frequency, root.total-games)));
+                                            height: parent.height;
+                                            background: Theme.accent;
+                                        }
+                                    }
+                                }
+                                // White wins, draws and black wins as one stacked bar.
+                                Rectangle {
+                                    width: root.table-result-width;
+                                    Rectangle {
+                                        height: 10px;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        clip: true;
+                                        HorizontalLayout {
+                                            spacing: 0px;
+                                            Rectangle {
+                                                horizontal-stretch: row.white-wins;
+                                                background: root.result-white;
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: row.draws;
+                                                background: root.result-draw;
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: row.black-wins;
+                                                background: root.result-black;
+                                            }
+                                        }
+                                    }
+                                }
+                                ContinuationCell { width: root.table-score-width; text: root.score-text(row.white-wins, row.draws, row.black-wins); foreground: Theme.foreground; right-aligned: true; }
+                                ContinuationCell { width: root.table-elo-width; text: row.white-elo + "/" + row.black-elo; foreground: Theme.foreground-muted; right-aligned: true; }
+                                ContinuationCell {
+                                    width: root.table-opening-width;
+                                    text: row.eco == "" ? row.opening-name : (row.opening-name == "" ? row.eco : row.eco + " " + row.opening-name);
+                                    foreground: Theme.foreground-muted;
                                 }
                             }
                         }

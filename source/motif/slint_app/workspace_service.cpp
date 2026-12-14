@@ -33,6 +33,7 @@ workspace_service::workspace_service(std::filesystem::path config_file)
         config_ = std::move(*config);
     } else {
         error_message_ = config.error().message;
+        config_load_error_ = std::move(config.error());
     }
 }
 
@@ -133,10 +134,57 @@ auto workspace_service::set_notation_below(bool const below) -> result<void>
     return {};
 }
 
+auto workspace_service::set_engine_paths(std::vector<std::string> paths) -> result<void>
+{
+    auto next_config = config_;
+    next_config.engine_paths = std::move(paths);
+    if (auto persisted = persist_config(next_config); !persisted) {
+        return persisted;
+    }
+    config_ = std::move(next_config);
+    return {};
+}
+
+auto workspace_service::set_layout(dock_layout const& layout) -> result<void>
+{
+    if (auto const valid = validate(layout); !valid) {
+        error_message_ = std::string {describe(valid.error())};
+        return tl::unexpected {error_code::invalid_argument};
+    }
+
+    auto next_config = config_;
+    next_config.layout = layout;
+    auto persisted = persist_config(next_config);
+    config_ = std::move(next_config);
+    return persisted;
+}
+
+auto workspace_service::preview_layout(dock_layout const& layout) -> result<void>
+{
+    if (auto const valid = validate(layout); !valid) {
+        error_message_ = std::string {describe(valid.error())};
+        return tl::unexpected {error_code::invalid_argument};
+    }
+    config_.layout = layout;
+    return {};
+}
+
+auto workspace_service::save_layout() -> result<void>
+{
+    return persist_config(config_);
+}
+
 auto workspace_service::persist_config(workspace_config const& config) -> result<void>
 {
     if (config_file_.empty()) {
         return {};
+    }
+
+    if (config_load_error_) {
+        error_message_ =
+            "Workspace settings were not saved because the existing configuration file could not be loaded and was left untouched: "
+            + config_load_error_->message;
+        return tl::unexpected {error_code::database_failure};
     }
 
     auto const saved = save_config(config, config_file_);

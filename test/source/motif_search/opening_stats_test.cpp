@@ -362,6 +362,15 @@ TEST_CASE("opening_stats::query uses a matching shallow index and falls back for
                                          .black_elo = black_elo_other,
                                          .eco = std::nullopt,
                                          .opening_name = std::nullopt})});
+    auto const deep_hash = hash_after_sans({"e4", "e5", "Nf3"});
+    auto fallback_progress = motif::db::work_progress {};
+    auto const fallback = manager->query_unfiltered_opening_stats(deep_hash, &fallback_progress);
+    REQUIRE(fallback.has_value());
+    auto const snapshot = fallback_progress.snapshot();
+    CHECK(snapshot.phase == motif::db::work_phase::counting_positions);
+    CHECK(snapshot.total == 1);
+    CHECK(snapshot.completed == 1);
+
     REQUIRE(manager->rebuild_opening_tree_index().has_value());
 
     auto const shallow_hash = hash_after_sans({});
@@ -370,12 +379,13 @@ TEST_CASE("opening_stats::query uses a matching shallow index and falls back for
     // Two games diverge on the first move (e4 vs. d4): two continuations.
     REQUIRE(shallow->continuations.size() == 2);
 
-    auto const deep_hash = hash_after_sans({"e4", "e5", "Nf3"});
-    auto const deep = motif::search::opening_stats::query(*manager, deep_hash);
+    auto progress = motif::db::work_progress {};
+    auto const deep = motif::search::opening_stats::query(*manager, deep_hash, motif::db::search_filter {}, &progress);
     REQUIRE(deep.has_value());
     // Only the first game reaches this position, with a single continuation.
     REQUIRE(deep->continuations.size() == 1);
     CHECK(deep->continuations.front().san == "Nc6");
+    CHECK(progress.snapshot().phase == motif::db::work_phase::finishing);
 }
 
 TEST_CASE("opening_stats::query ignores null Elo values in averages", "[motif-search][opening_stats]")
@@ -1349,6 +1359,99 @@ TEST_CASE("opening_stats::query filtered with transposition counts only games th
     // Only game1 is in filtered_ids (game2 never passes through parent_hash)
     CHECK(cont.frequency == 1);
     CHECK(cont.direct_frequency == 1);
+}
+
+TEST_CASE("opening_stats::query filtered frequency counts allowed games that transpose into the child later",
+          "[motif-search][opening_stats][filter]")
+{
+    // Root P = after Nf3 Nc6. Child X = after Nf3 Nc6 Nc3.
+    // alice-direct plays Nc3 from P; alice-detour plays Ng1 from P and only
+    // reaches X seven plies in; bob plays Nc3 from P but is filtered out.
+    tmp_dir const tdir {"filter_late_transposition"};
+    auto manager = motif::db::database_manager::create(tdir.path, "filter-late-transposition-db");
+    REQUIRE(manager.has_value());
+
+    auto const plain = [](std::initializer_list<char const*> sans) -> game_spec
+    {
+        return game_spec {.sans = sans,
+                          .result = "1-0",
+                          .white_elo = white_elo_high,
+                          .black_elo = black_elo_high,
+                          .eco = std::nullopt,
+                          .opening_name = std::nullopt};
+    };
+    insert_games_and_rebuild(*manager,
+                             {make_game_named(plain({"Nf3", "Nc6", "Nc3", "Nf6"}), "Alice", "Opp1"),
+                              make_game_named(plain({"Nf3", "Nc6", "Ng1", "Nb8", "Nc3", "Nc6", "Nf3"}), "Alice", "Opp2"),
+                              make_game_named(plain({"Nf3", "Nc6", "Nc3"}), "Bob", "Opp3")});
+
+    auto const root = hash_after_sans({"Nf3", "Nc6"});
+    auto const via_nc3 = hash_after_sans({"Nf3", "Nc6", "Nc3"});
+
+    motif::db::search_filter filter;
+    filter.player_name = "Alice";
+    auto stats = motif::search::opening_stats::query(*manager, root, filter);
+    REQUIRE(stats.has_value());
+    CHECK(stats->total_games == 2);
+    REQUIRE(stats->continuations.size() == 2);
+
+    auto const nc3 = std::ranges::find(stats->continuations, "Nc3", &motif::search::opening_stats::continuation::san);
+    REQUIRE(nc3 != stats->continuations.end());
+    CHECK(nc3->result_hash == via_nc3);
+    CHECK(nc3->direct_frequency == 1);
+    CHECK(nc3->frequency == 2);  // alice-direct and alice-detour, not bob
+
+    auto const ng1 = std::ranges::find(stats->continuations, "Ng1", &motif::search::opening_stats::continuation::san);
+    REQUIRE(ng1 != stats->continuations.end());
+    CHECK(ng1->direct_frequency == 1);
+    CHECK(ng1->frequency == 1);
+}
+
+TEST_CASE("opening_stats::query reports counted progress for a filtered query", "[motif-search][opening_stats][filter][progress]")
+{
+    tmp_dir const tdir {"filter_progress"};
+    auto manager = motif::db::database_manager::create(tdir.path, "filter-progress-db");
+    REQUIRE(manager.has_value());
+
+    auto const plain = [](std::initializer_list<char const*> sans) -> game_spec
+    {
+        return game_spec {.sans = sans,
+                          .result = "1-0",
+                          .white_elo = white_elo_high,
+                          .black_elo = black_elo_high,
+                          .eco = std::nullopt,
+                          .opening_name = std::nullopt};
+    };
+    insert_games_and_rebuild(*manager,
+                             {make_game_named(plain({"Nf3", "Nc6", "Nc3"}), "Alice", "Opp1"),
+                              make_game_named(plain({"Nf3", "Nc6", "Ng1"}), "Alice", "Opp2"),
+                              make_game_named(plain({"Nf3", "Nc6", "Nc3"}), "Bob", "Opp3")});
+
+    auto const root = hash_after_sans({"Nf3", "Nc6"});
+    auto const root_games = manager->position_game_ids(root);
+    REQUIRE(root_games.has_value());
+
+    // The final counted phase has processed all three games.
+    auto counted = motif::db::work_progress {};
+    auto rows = manager->query_filtered_opening_stats(root, *root_games, &counted);
+    REQUIRE(rows.has_value());
+    REQUIRE(rows->size() == 2);
+    auto const counted_end = counted.snapshot();
+    CHECK(counted_end.phase == motif::db::work_phase::counting_positions);
+    CHECK(counted_end.total == 3);
+    CHECK(counted_end.completed == 3);
+
+    // Through the search entry point the query finishes in the closing phase.
+    auto query_progress = motif::db::work_progress {};
+    motif::db::search_filter filter;
+    filter.player_name = "Alice";
+    REQUIRE(motif::search::opening_stats::query(*manager, root, filter, &query_progress).has_value());
+    CHECK(query_progress.snapshot().phase == motif::db::work_phase::finishing);
+
+    // An unfiltered query also reports its final phase.
+    auto unfiltered = motif::db::work_progress {};
+    REQUIRE(motif::search::opening_stats::query(*manager, root, motif::db::search_filter {}, &unfiltered).has_value());
+    CHECK(unfiltered.snapshot().phase == motif::db::work_phase::finishing);
 }
 
 // ─── Elo distribution (3b-3) ─────────────────────────────────────────────────

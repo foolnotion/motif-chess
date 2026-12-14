@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "motif/db/types.hpp"
+#include "motif/db/work_progress.hpp"
 #include "motif/search/error.hpp"
 
 namespace motif::db
@@ -45,8 +46,14 @@ struct stats
 };
 
 [[nodiscard]] auto query(motif::db::database_manager const& database, motif::db::zobrist_hash hash) -> result<stats>;
-[[nodiscard]] auto query(motif::db::database_manager const& database, motif::db::zobrist_hash hash, motif::db::search_filter const& filter)
-    -> result<stats>;
+// With a metadata filter and a progress object, the query reports what it is
+// doing through the object (applying_filters, then the counted reading_games,
+// replaying_moves and counting_positions phases, then finishing). Unfiltered
+// queries also report finishing and any countable fallback work.
+[[nodiscard]] auto query(motif::db::database_manager const& database,
+                         motif::db::zobrist_hash hash,
+                         motif::db::search_filter const& filter,
+                         motif::db::work_progress* progress = nullptr) -> result<stats>;
 
 [[nodiscard]] auto query_elo_distribution(motif::db::database_manager const& database,
                                           motif::db::zobrist_hash hash,

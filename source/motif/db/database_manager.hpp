@@ -21,6 +21,7 @@
 #include "motif/db/postings_segment_set.hpp"
 #include "motif/db/resource_governor.hpp"
 #include "motif/db/types.hpp"
+#include "motif/db/work_progress.hpp"
 
 struct sqlite3;
 
@@ -350,10 +351,15 @@ class database_manager
 
     // Unfiltered opening-stat aggregate. Uses the shallow continuation index
     // only when exact postings prove the index covers every root occurrence.
-    auto query_unfiltered_opening_stats(zobrist_hash hash) const -> result<std::vector<opening_stat_agg_row>>;
+    auto query_unfiltered_opening_stats(zobrist_hash hash, work_progress* progress = nullptr) const
+        -> result<std::vector<opening_stat_agg_row>>;
 
     // Filtered continuation aggregate from exact postings and bounded replay.
-    auto query_filtered_opening_stats(zobrist_hash hash, std::vector<game_id> const& game_ids) const
+    // When progress is given it moves through reading_games (one item per
+    // game), replaying_moves (one per occurrence of hash) and
+    // counting_positions (one per distinct continuation), each with its total
+    // known when the phase begins.
+    auto query_filtered_opening_stats(zobrist_hash hash, std::vector<game_id> const& game_ids, work_progress* progress = nullptr) const
         -> result<std::vector<opening_stat_agg_row>>;
 
     // Bounded continuation rows per exact root occurrence, from postings and

@@ -1,11 +1,607 @@
 import { GameBrowser, GameRow } from "game_browser.slint";
-import { GameReviewPanel, SquareHighlight } from "board_notation.slint";
+import { DockBoardPanel, NotationPanel, SquareHighlight } from "board_notation.slint";
 import { ContinuationRow, PositionSearchPanel, SearchMatchRow } from "position_search.slint";
-import { Button, LineEdit, Palette, StyleMetrics } from "std-widgets.slint";
+import { EngineAnalysisPanel, EngineState } from "engine_panel.slint";
+import { Button, StyleMetrics } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+// The engine panel keeps its state and callbacks in this global, which the host
+// reaches through the window.
+export { EngineState }
 
 export struct RecentEntry {
     name: string,
     path: string,
+}
+
+// One tab of an area's tab strip. id names the panel to the host.
+export struct DockTab {
+    id: string,
+    title: string,
+    selected: bool,
+}
+
+// A tabbed area of the dock, in dock-stage coordinates. path names the area to
+// the host; it is only meaningful together with the arrangement it came from.
+export struct DockArea {
+    path: string,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    tabs: [DockTab],
+}
+
+// The draggable gap between two neighboring parts of the dock. vertical is
+// true when the gap is a vertical bar (the parts sit side by side). first-extent
+// is the size of the first part along the split, available-extent the size both
+// parts share, and minimum/maximum bound first-extent.
+export struct DockSplit {
+    path: string,
+    vertical: bool,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+    first-extent: length,
+    available-extent: length,
+    minimum: length,
+    maximum: length,
+}
+
+// Where the host puts a panel's content; shown is false for a hidden panel or
+// one that is behind another tab.
+export struct DockPanelFrame {
+    shown: bool,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+// What releasing a dragged panel at the pointer would do. area names the part
+// of the dock it lands beside or in ("" is the whole dock); edge is empty when
+// the panel becomes a tab, otherwise left, right, top or bottom. The rectangle
+// is the region to highlight, in dock-stage coordinates.
+export struct DockDropPreview {
+    valid: bool,
+    area: string,
+    edge: string,
+    over-tabs: bool,
+    window-edge: bool,
+    x: length,
+    y: length,
+    width: length,
+    height: length,
+}
+
+// A panel with no placement. It is restored from the View menu.
+export struct DockHiddenPanel {
+    id: string,
+    title: string,
+}
+
+// Pointer and keyboard behavior shared by every draggable dock item. A press
+// that moves past the threshold becomes a drag whose pointer position is
+// reported in window coordinates; a press released without moving, Enter and
+// Space activate the item. Escape abandons a drag in progress.
+component DockDragHandle inherits FocusScope {
+    out property <bool> dragging: false;
+    out property <bool> hovered: area.has-hover;
+    in property <bool> drag-enabled: true;
+    callback activated();
+    callback remove();
+    callback nudge(int);
+    callback drag-started();
+    callback drag-moved(length, length);
+    callback drag-dropped(length, length);
+    callback drag-aborted();
+
+    property <bool> armed: false;
+    property <length> press-x: 0px;
+    property <length> press-y: 0px;
+    property <length> drag-threshold: 6px;
+    focus-on-tab-navigation: true;
+
+    // Losing the right to drag mid-gesture abandons it rather than leaving the
+    // host holding a drag nobody can finish.
+    changed drag-enabled => {
+        if (!root.drag-enabled && root.dragging) {
+            root.armed = false;
+            root.dragging = false;
+            root.drag-aborted();
+        }
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.Escape && root.armed) {
+            root.armed = false;
+            if (root.dragging) {
+                root.dragging = false;
+                root.drag-aborted();
+            }
+            return accept;
+        }
+        if (event.text == " " || event.text == Key.Return) {
+            root.activated();
+            return accept;
+        }
+        if (event.text == Key.Delete) {
+            root.remove();
+            return accept;
+        }
+        if (event.modifiers.control && event.text == Key.LeftArrow) {
+            root.nudge(-1);
+            return accept;
+        }
+        if (event.modifiers.control && event.text == Key.RightArrow) {
+            root.nudge(1);
+            return accept;
+        }
+        return reject;
+    }
+
+    area := TouchArea {
+        mouse-cursor: root.dragging ? MouseCursor.grabbing : MouseCursor.grab;
+        pointer-event(event) => {
+            // A cancel (the pointer left, the grab was lost) carries no usable
+            // button, so it must be handled before the button filter.
+            if (event.kind == PointerEventKind.cancel) {
+                root.armed = false;
+                if (root.dragging) {
+                    root.dragging = false;
+                    root.drag-aborted();
+                }
+                return;
+            }
+            if (event.button != PointerEventButton.left) {
+                return;
+            }
+            if (event.kind == PointerEventKind.down) {
+                root.focus();
+                root.armed = true;
+                root.dragging = false;
+                root.press-x = self.mouse-x;
+                root.press-y = self.mouse-y;
+            } else if (event.kind == PointerEventKind.up) {
+                if (root.armed) {
+                    root.armed = false;
+                    if (root.dragging) {
+                        root.dragging = false;
+                        root.drag-dropped(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    } else {
+                        root.activated();
+                    }
+                }
+            }
+        }
+        moved => {
+            if (!root.armed) {
+                return;
+            }
+            if (!root.dragging && abs(self.mouse-x - root.press-x) + abs(self.mouse-y - root.press-y) > root.drag-threshold) {
+                if (root.drag-enabled) {
+                    root.dragging = true;
+                    root.drag-started();
+                } else {
+                    // Moved too far to be a click and not allowed to drag.
+                    root.armed = false;
+                }
+            }
+            if (root.dragging) {
+                root.drag-moved(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+        @children
+    }
+}
+
+// One draggable tab. The tab computes where a dragged panel would be inserted
+// relative to itself: the tab claims the pointer between the midpoints of its
+// neighboring gaps, and the first and last tabs also claim the open space
+// before and after the row, so exactly one tab claims any pointer position.
+component DockTabItem inherits Rectangle {
+    in property <string> tab-id;
+    in property <string> title;
+    in property <bool> selected: false;
+    in property <int> index: 0;
+    in property <bool> first: false;
+    in property <bool> last: false;
+    in property <bool> dragged: false;
+    in property <bool> drag-enabled: true;
+    // The zone asks the tab showing this panel to hold keyboard focus, so
+    // focus follows a panel to its new position after a reorder.
+    in property <bool> wants-focus: false;
+    out property <bool> focused: handle.has-focus;
+    in property <bool> pointer-in-strip: false;
+    in property <length> pointer-x: 0px;
+    in property <bool> marker-before: false;
+    in property <bool> marker-after: false;
+    out property <int> insert-candidate: root.pointer-in-strip
+        && (root.first || root.pointer-x >= root.x - 2px)
+        && (root.last || root.pointer-x < root.x + root.width + 2px)
+        ? (root.pointer-x < root.x + root.width / 2 ? root.index : root.index + 1) : -1;
+    callback activated();
+    callback hide-requested();
+    callback nudge(int);
+    callback drag-started();
+    callback drag-moved(length, length);
+    callback drag-dropped(length, length);
+    callback drag-aborted();
+
+    changed wants-focus => {
+        if (root.wants-focus && !handle.has-focus) {
+            handle.focus();
+        }
+    }
+    init => {
+        if (root.wants-focus && !handle.has-focus) {
+            handle.focus();
+        }
+    }
+
+    preferred-width: row.preferred-width;
+    min-width: row.preferred-width;
+    // No outline per tab: the selected tab is a tinted fill with an underline,
+    // and only keyboard focus draws a ring.
+    border-radius: 4px;
+    border-width: handle.has-focus ? 1px : 0px;
+    border-color: Theme.selection-border;
+    background: root.selected ? Theme.selection-background : (handle.hovered ? Theme.border.transparentize(0.6) : transparent);
+    opacity: root.dragged ? 0.45 : 1.0;
+
+    handle := DockDragHandle {
+        drag-enabled: root.drag-enabled;
+        accessible-role: tab;
+        accessible-label: root.title;
+        accessible-description: "Drag to move this panel, Control and arrow keys to reorder, Delete to hide";
+        accessible-checkable: true;
+        accessible-checked: root.selected;
+        accessible-action-default => { root.activated(); }
+        activated => { root.activated(); }
+        remove => { root.hide-requested(); }
+        nudge(delta) => { root.nudge(delta); }
+        drag-started => { root.drag-started(); }
+        drag-moved(wx, wy) => { root.drag-moved(wx, wy); }
+        drag-dropped(wx, wy) => { root.drag-dropped(wx, wy); }
+        drag-aborted => { root.drag-aborted(); }
+
+        row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 2px;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                color: root.selected ? Theme.selection-foreground : Theme.foreground;
+                font-weight: root.selected ? 700 : 400;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                width: 22px;
+                hide-area := TouchArea {
+                    mouse-cursor: MouseCursor.pointer;
+                    accessible-role: button;
+                    accessible-label: "Hide " + root.title + " panel";
+                    accessible-action-default => { root.hide-requested(); }
+                    clicked => { root.hide-requested(); }
+                }
+                Text {
+                    text: "×";
+                    color: root.selected ? Theme.selection-foreground : Theme.foreground-muted;
+                    opacity: hide-area.has-hover ? 1.0 : 0.65;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    if root.selected: Rectangle {
+        x: 6px;
+        y: root.height - 2px;
+        width: root.width - 12px;
+        height: 2px;
+        background: Theme.selection-border;
+    }
+    if root.marker-before: Rectangle {
+        x: 0px;
+        width: 3px;
+        background: Theme.selection-border;
+    }
+    if root.marker-after: Rectangle {
+        x: root.width - self.width;
+        width: 3px;
+        background: Theme.selection-border;
+    }
+}
+
+// The region a dragged panel would land in: one tinted, outlined box with a
+// short sentence saying what the drop will do.
+component DockDropPreviewBox inherits Rectangle {
+    in property <string> prompt;
+
+    border-radius: 5px;
+    border-width: 2px;
+    border-color: Theme.selection-border;
+    background: Theme.selection-border.transparentize(0.82);
+
+    Text {
+        text: root.prompt;
+        color: Theme.foreground;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+component DockAreaFrame inherits Rectangle {
+    in property <[DockTab]> tabs;
+    in property <bool> drag-active: false;
+    in property <string> drag-panel: "";
+    // Dragged pointer position in window coordinates.
+    in property <length> drag-x: 0px;
+    in property <length> drag-y: 0px;
+    in property <bool> drag-enabled: true;
+    // Whether the dragged pointer is over this zone's tab strip, and the tab
+    // position, in this zone's tab order, a drop there inserts before.
+    out property <bool> strip-hover: root.drag-active
+        && root.drag-x >= root.absolute-position.x && root.drag-x < root.absolute-position.x + root.width
+        && root.drag-y >= root.absolute-position.y && root.drag-y < root.absolute-position.y + root.strip-height;
+    out property <int> drop-index: root.strip-hover ? root.insert-index : root.tabs.length;
+    callback select(string);
+    callback reorder(string, int);
+    callback hide(string);
+    // The tab slot a drop on this strip would use, reported while the pointer
+    // is over the strip.
+    callback slot-reported(int);
+    callback drag-started(string, string);
+    callback drag-moved(length, length);
+    callback drag-dropped(length, length);
+    callback drag-aborted();
+
+    // Tab slot under the pointer, or -1 off the strip. Reported from this one
+    // derived value rather than from drop-index and strip-hover separately: when
+    // the pointer jumps onto the strip, both change in the same step, drop-index
+    // can end where it began, and a handler on either alone would report a stale
+    // slot or none.
+    out property <int> hover-slot: root.strip-hover ? root.drop-index : -1;
+    changed hover-slot => {
+        if (root.hover-slot >= 0) {
+            root.slot-reported(root.hover-slot);
+        }
+    }
+
+    property <int> insert-index: 0;
+    // Panel whose tab holds keyboard focus; tabs are recycled by position, so
+    // this is what lets focus follow the panel when the order changes.
+    property <string> focus-panel: "";
+    property <length> strip-height: 40px;
+    property <length> strip-inset: 4px;
+    property <length> arrow-width: 28px;
+    property <length> scroll-step: 96px;
+    // Depends only on the zone width the host assigns, never on the strip's
+    // own children, so toggling the arrows cannot feed back into this test.
+    property <bool> tabs-overflow: tab-row.preferred-width > root.width;
+    property <length> row-pointer-x: root.drag-x - root.absolute-position.x - tab-flick.x - tab-flick.viewport-x;
+
+    // The one outline in the dock: panels inside draw none of their own.
+    border-width: 1px;
+    border-color: Theme.border;
+    border-radius: 5px;
+    background: Theme.background;
+    clip: true;
+
+    function reveal(item-x: length, item-width: length) {
+        if (item-x + tab-flick.viewport-x < 0px) {
+            tab-flick.viewport-x = -item-x;
+        } else if (item-x + item-width + tab-flick.viewport-x > tab-flick.width) {
+            tab-flick.viewport-x = min(0px, tab-flick.width - item-x - item-width);
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.strip-height;
+        background: Theme.surface;
+        accessible-role: tab-list;
+        accessible-label: "Panel tabs";
+
+        // A strip wider than the zone scrolls instead of clipping tabs; the
+        // arrows make the hidden tabs reachable without a wheel or drag.
+        if root.tabs-overflow: Button {
+            x: root.strip-inset;
+            y: root.strip-inset;
+            width: root.arrow-width;
+            height: 32px;
+            text: "‹";
+            accessible-label: "Scroll tabs left";
+            enabled: tab-flick.viewport-x < 0px;
+            clicked => { tab-flick.viewport-x = min(0px, tab-flick.viewport-x + root.scroll-step); }
+        }
+        // Dragging a tab is a panel move, never a scroll gesture.
+        tab-flick := Flickable {
+            interactive: false;
+            x: root.tabs-overflow ? root.strip-inset * 2 + root.arrow-width : 0px;
+            y: 0px;
+            width: root.tabs-overflow ? root.width - 2 * (root.strip-inset * 2 + root.arrow-width) : root.width;
+            height: root.strip-height;
+            viewport-width: tab-row.width;
+            tab-row := HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: max(self.preferred-width, tab-flick.width);
+                padding: root.strip-inset;
+                spacing: 4px;
+                alignment: start;
+                for entry[index] in root.tabs: DockTabItem {
+                    tab-id: entry.id;
+                    title: entry.title;
+                    selected: entry.selected;
+                    index: index;
+                    first: index == 0;
+                    last: index == root.tabs.length - 1;
+                    drag-enabled: root.drag-enabled;
+                    wants-focus: root.focus-panel == entry.id;
+                    changed focused => {
+                        if (self.focused) {
+                            root.focus-panel = entry.id;
+                        } else if (root.focus-panel == entry.id) {
+                            root.focus-panel = "";
+                        }
+                    }
+                    dragged: root.drag-active && root.drag-panel == entry.id;
+                    pointer-in-strip: root.strip-hover;
+                    pointer-x: root.row-pointer-x;
+                    marker-before: root.strip-hover && root.insert-index == index;
+                    marker-after: root.strip-hover && index == root.tabs.length - 1 && root.insert-index == root.tabs.length;
+                    activated => { root.select(entry.id); }
+                    hide-requested => { root.hide(entry.id); }
+                    nudge(delta) => { root.reorder(entry.id, delta); }
+                    drag-started => { root.drag-started(entry.id, entry.title); }
+                    drag-moved(wx, wy) => { root.drag-moved(wx, wy); }
+                    drag-dropped(wx, wy) => { root.drag-dropped(wx, wy); }
+                    drag-aborted => { root.drag-aborted(); }
+                    changed insert-candidate => {
+                        if (self.insert-candidate >= 0) {
+                            root.insert-index = self.insert-candidate;
+                        }
+                    }
+                    changed selected => {
+                        if (self.selected) {
+                            root.reveal(self.x, self.width);
+                        }
+                    }
+                }
+            }
+        }
+        if root.tabs-overflow: Button {
+            x: root.width - root.strip-inset - root.arrow-width;
+            y: root.strip-inset;
+            width: root.arrow-width;
+            height: 32px;
+            text: "›";
+            accessible-label: "Scroll tabs right";
+            enabled: tab-flick.viewport-x > tab-flick.width - tab-flick.viewport-width;
+            clicked => { tab-flick.viewport-x = max(tab-flick.width - tab-flick.viewport-width, tab-flick.viewport-x - root.scroll-step); }
+        }
+    }
+}
+
+// A draggable boundary between two dock regions, sized to be easy to grab: the
+// host places it over the gap between the regions, and the bar drawn at its
+// center fits inside that gap. value is the size of the region the splitter
+// resizes; grow-sign is +1 when moving the pointer along the splitter's axis
+// (right or down) grows that region and -1 when it shrinks it. The splitter
+// proposes sizes already bounded to [minimum, maximum] and owns no size state.
+// Pointer drags, arrow keys (Shift for larger steps) and Home or a double click
+// (back to the automatic size) are all supported; Escape abandons a drag.
+component DockSplitter inherits FocusScope {
+    in property <bool> vertical: true;
+    in property <length> value;
+    in property <length> minimum;
+    in property <length> maximum;
+    in property <int> grow-sign: 1;
+    in property <string> label;
+    out property <bool> dragging: false;
+    callback resized(length);
+    // The size has settled: a drag ended or a key press was handled.
+    callback finished();
+    callback reset-requested();
+
+    property <length> start-pointer: 0px;
+    property <length> start-value: 0px;
+    property <length> key-step: 16px;
+    property <bool> active: root.dragging || root.has-focus || area.has-hover;
+    focus-on-tab-navigation: true;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: Math.round(root.value / 1px) + " pixels";
+    accessible-value-minimum: root.minimum / 1px;
+    accessible-value-maximum: max(root.minimum, root.maximum) / 1px;
+    accessible-action-increment => { root.nudge(root.key-step); }
+    accessible-action-decrement => { root.nudge(-root.key-step); }
+
+    pure function bounded(size: length) -> length {
+        return min(max(size, root.minimum), max(root.minimum, root.maximum));
+    }
+    function nudge(delta: length) {
+        root.resized(root.bounded(root.value + root.grow-sign * delta));
+        root.finished();
+    }
+    function pointer-position() -> length {
+        return root.vertical ? area.absolute-position.x + area.mouse-x : area.absolute-position.y + area.mouse-y;
+    }
+    function end-drag() {
+        if (root.dragging) {
+            root.dragging = false;
+            root.finished();
+        }
+    }
+
+    key-pressed(event) => {
+        if (event.text == Key.Escape && root.dragging) {
+            root.resized(root.bounded(root.start-value));
+            root.end-drag();
+            return accept;
+        }
+        if (event.text == Key.Home) {
+            root.reset-requested();
+            return accept;
+        }
+        let step = event.modifiers.shift ? root.key-step * 4 : root.key-step;
+        if ((root.vertical && event.text == Key.LeftArrow) || (!root.vertical && event.text == Key.UpArrow)) {
+            root.nudge(-step);
+            return accept;
+        }
+        if ((root.vertical && event.text == Key.RightArrow) || (!root.vertical && event.text == Key.DownArrow)) {
+            root.nudge(step);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        width: root.vertical ? (root.active ? 4px : 2px) : root.width;
+        height: root.vertical ? root.height : (root.active ? 4px : 2px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: 2px;
+        background: root.dragging || root.has-focus ? Theme.selection-border
+            : (area.has-hover ? Theme.selection-border.transparentize(0.5) : Theme.border.transparentize(0.4));
+    }
+
+    area := TouchArea {
+        mouse-cursor: root.vertical ? MouseCursor.col-resize : MouseCursor.row-resize;
+        pointer-event(event) => {
+            // A cancel carries no usable button, so it precedes the button filter.
+            if (event.kind == PointerEventKind.cancel) {
+                root.end-drag();
+                return;
+            }
+            if (event.button != PointerEventButton.left) {
+                return;
+            }
+            if (event.kind == PointerEventKind.down) {
+                root.focus();
+                root.dragging = true;
+                root.start-pointer = root.pointer-position();
+                root.start-value = root.value;
+            } else if (event.kind == PointerEventKind.up) {
+                root.end-drag();
+            }
+        }
+        moved => {
+            if (root.dragging) {
+                root.resized(root.bounded(root.start-value + root.grow-sign * (root.pointer-position() - root.start-pointer)));
+            }
+        }
+        double-clicked => {
+            root.reset-requested();
+        }
+    }
 }
 
 export component WorkspaceWindow inherits Window {
@@ -20,10 +616,6 @@ export component WorkspaceWindow inherits Window {
     in property <string> board-error-text: "";
     in property <string> search-error-text: "";
     in property <[RecentEntry]> recent-databases;
-    in-out property <string> create-path-text;
-    in-out property <string> create-name-text;
-    in-out property <string> open-path-text;
-    in-out property <string> import-path-text;
     in property <bool> import-active: false;
     in property <bool> import-status-visible: false;
     in property <string> import-state-text;
@@ -42,6 +634,7 @@ export component WorkspaceWindow inherits Window {
     in-out property <string> game-player-filter;
     in-out property <string> game-result-filter;
     in property <string> game-active-title;
+    in property <string> game-loading-title;
     in property <[int]> game-column-widths;
     in property <int> game-sort-column: 0;
     in property <bool> game-sort-ascending: true;
@@ -60,8 +653,7 @@ export component WorkspaceWindow inherits Window {
     in property <string> board-result;
     in property <[string]> board-san-moves;
     in property <int> board-current-ply;
-    in property <bool> board-panel-visible: true;
-    in property <bool> notation-below: false;
+
     in property <[SearchMatchRow]> search-matches;
     in property <int> search-total-matches;
     in property <int> search-page-index;
@@ -73,18 +665,29 @@ export component WorkspaceWindow inherits Window {
     in property <bool> search-searching: false;
     in property <bool> search-auto-search: true;
     in property <bool> search-busy: false;
+    // 0 to 1 while the running search can say how far along it is, -1 when it cannot.
+    in property <float> search-progress: -1;
+    in property <string> search-progress-label;
 
-    // 0 = games browser, 1 = position explorer. Owned by the UI: the tabs
-    // swap which sidebar panel is mounted, so no C++ round-trip is involved.
-    in-out property <int> sidebar-tab: 0;
+    // Published from the persisted dock layout, already arranged for the
+    // current stage size. The host owns the arrangement; the window keeps no
+    // second copy. dock-panel-frames has one row per panel in a fixed order:
+    // games, board, notation, explorer, engine, import.
+    in property <[DockArea]> dock-areas;
+    in property <[DockSplit]> dock-splits;
+    in property <[DockPanelFrame]> dock-panel-frames;
+    in property <[DockHiddenPanel]> hidden-panels;
+    // Smallest stage that gives every area the room its panels need.
+    in property <length> dock-min-width: 0px;
+    in property <length> dock-min-height: 0px;
 
-    callback create-requested(string, string);
-    callback open-requested(string);
+    callback create-requested();
+    callback open-requested();
     callback scratch-requested();
     callback close-requested();
     callback dismiss-error();
     callback recent-activated(string);
-    callback import-requested(string);
+    callback import-requested();
     callback cancel-import-requested();
     callback game-filters-changed(string, string);
     callback game-page-requested(int);
@@ -100,8 +703,23 @@ export component WorkspaceWindow inherits Window {
     callback board-navigate-next();
     callback board-navigate-last();
     callback board-orientation-toggled();
-    callback board-panel-visibility-toggled();
-    callback notation-layout-toggled();
+    callback dock-select-requested(string);
+    // A dragged panel was released: the panel, the area it lands in or beside,
+    // the edge (empty for a tab), and the tab position among the area's tabs
+    // before the panel is lifted out (-1 to append).
+    callback dock-drop-requested(string, string, string, int);
+    callback dock-restore-requested(string);
+    callback dock-reorder-requested(string, int);
+    callback dock-hide-requested(string);
+    callback dock-reset-requested();
+    // A splitter moved: the split and the size the first part now takes.
+    // dock-resize-finished follows when it settles.
+    callback dock-resize-requested(string, length);
+    callback dock-resize-finished();
+    // The stage the dock is arranged in changed size.
+    callback dock-stage-resized(length, length);
+    // Where a dragged panel would land at a stage position. Pure: it only reads.
+    pure callback dock-drop-preview-requested(string, length, length) -> DockDropPreview;
     callback search-requested();
     callback search-auto-search-toggled(bool);
     callback search-match-activated(int);
@@ -116,19 +734,108 @@ export component WorkspaceWindow inherits Window {
         : (root.board-error-text != "" ? root.board-error-text
         : root.browser-error-text));
     property <bool> workspace-idle: !root.busy && !root.browser-busy && !root.search-busy && !root.import-active;
-    // The review pane needs two usable columns, while the browser remains
-    // useful at a narrower width because its table scrolls horizontally.
-    // These are desktop usability floors and startup dimensions, not a
-    // replacement for the stretch-based layout below.
-    min-width: 1180px;
+    title: "Motif Chess";
+    // Keep the default workspace usable at the narrow design size.
+    min-width: root.has-database ? max(960px, root.dock-min-width + 2 * root.window-padding) : 960px;
     preferred-width: 1440px;
-    min-height: 640px;
+    min-height: root.has-database ? max(560px, root.dock-min-height + root.window-chrome-height) : 560px;
     preferred-height: 860px;
 
+    property <bool> confirming-reset: false;
+    // Drag in progress: the panel being carried and the pointer in window coordinates.
+    property <bool> drag-active: false;
+    property <string> drag-panel: "";
+    property <string> drag-title: "";
+    property <length> drag-x: 0px;
+    property <length> drag-y: 0px;
+    property <string> import-summary-text: root.import-state-text
+        + (root.import-active && root.import-phase-text != "" ? " · " + root.import-phase-text : "")
+        + " · " + root.import-processed + " / " + root.import-total + " processed · "
+        + root.import-committed + " committed · " + root.import-skipped + " skipped · "
+        + root.import-errors + " errors";
 
-    // The review and browser panes declare compatible baseline widths below;
-    // stretch factors then consume every additional pixel proportionally.
-    background: Palette.background;
+    // Everything above and below the stage: the 48px menu bar the style draws
+    // inside the window, the header row, the error strip and the window
+    // padding and spacing. Measured as window height less stage height (1402 -
+    // 1240) in a live window; without the menu bar the window's minimum height
+    // fell 48px short of the dock's minimum stage.
+    property <length> window-chrome-height: 162px;
+    property <length> window-padding: 14px;
+    property <length> splitter-hit: 12px;
+    // The dock is editable unless the workspace is busy rewriting state.
+    property <bool> dock-editable: !root.busy;
+    property <DockPanelFrame> games-frame: root.dock-panel-frames[0];
+    property <DockPanelFrame> board-frame: root.dock-panel-frames[1];
+    property <DockPanelFrame> notation-frame: root.dock-panel-frames[2];
+    property <DockPanelFrame> explorer-frame: root.dock-panel-frames[3];
+    property <DockPanelFrame> engine-frame: root.dock-panel-frames[4];
+    property <DockPanelFrame> import-frame: root.dock-panel-frames[5];
+
+    changed has-database => {
+        if (!root.has-database) {
+            root.confirming-reset = false;
+            root.cancel-drag();
+        }
+    }
+
+    // Tab position the pointer last indicated, and the area it was over.
+    property <string> tab-slot-area: "";
+    property <int> tab-slot: -1;
+    // Pointer position in dock-stage coordinates.
+    property <length> stage-px: root.drag-x - dock-stage.absolute-position.x;
+    property <length> stage-py: root.drag-y - dock-stage.absolute-position.y;
+    property <DockDropPreview> drop-preview: root.drag-active && root.dock-editable
+        ? root.dock-drop-preview-requested(root.drag-panel, root.stage-px, root.stage-py)
+        : { valid: false };
+
+    function begin-drag(panel: string, title: string) {
+        root.drag-panel = panel;
+        root.drag-title = title;
+        root.tab-slot-area = "";
+        root.tab-slot = -1;
+        root.drag-active = true;
+    }
+    function cancel-drag() {
+        root.drag-active = false;
+        root.drag-panel = "";
+        root.drag-title = "";
+        root.tab-slot-area = "";
+        root.tab-slot = -1;
+    }
+    // A drop completes at the target the last move indicated, which the user
+    // saw highlighted: the release position is not re-derived, because the tab
+    // position is updated by change handlers.
+    function finish-drag() {
+        if (root.drag-active && root.dock-editable && root.drop-preview.valid) {
+            root.dock-drop-requested(root.drag-panel, root.drop-preview.area, root.drop-preview.edge,
+                root.drop-preview.over-tabs && root.tab-slot-area == root.drop-preview.area ? root.tab-slot : -1);
+        }
+        root.cancel-drag();
+    }
+    pure function drop-prompt(preview: DockDropPreview, title: string) -> string {
+        return preview.over-tabs || preview.edge == "" ? "Add " + title + " as a tab"
+            : (preview.window-edge ? "Place " + title + " along the " + preview.edge + " of the window"
+            : (preview.edge == "left" ? "Place " + title + " to the left"
+            : (preview.edge == "right" ? "Place " + title + " to the right"
+            : (preview.edge == "top" ? "Place " + title + " above" : "Place " + title + " below"))));
+    }
+
+    background: Theme.background;
+    // Hidden panels are restored here; nothing is drawn for them in the
+    // window itself.
+    MenuBar {
+        Menu {
+            title: "View";
+            Menu {
+                title: "Show Panel";
+                enabled: root.has-database && root.dock-editable && root.hidden-panels.length > 0;
+                for panel in root.hidden-panels: MenuItem {
+                    title: panel.title;
+                    activated => { root.dock-restore-requested(panel.id); }
+                }
+            }
+        }
+    }
     VerticalLayout {
         padding: 14px;
         spacing: 12px;
@@ -148,54 +855,24 @@ export component WorkspaceWindow inherits Window {
                         text: "No database open";
                         font-size: 22px;
                         font-weight: 700;
-                        color: Palette.foreground;
+                        color: Theme.foreground;
                     }
                     Rectangle {
                         border-radius: 5px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        background: Palette.alternate-background;
+                        background: Theme.surface;
                         VerticalLayout {
                             padding: 16px;
                             spacing: 10px;
-                            Text { text: "Create a new database"; color: Palette.alternate-foreground; font-weight: 700; }
-                            HorizontalLayout {
-                                spacing: StyleMetrics.layout-spacing;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: "Directory path";
-                                    text <=> root.create-path-text;
-                                    enabled: !root.busy;
-                                }
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: "Name";
-                                    text <=> root.create-name-text;
-                                    enabled: !root.busy;
-                                }
-                                Button {
-                                    text: "Create";
-                                    enabled: !root.busy && root.create-path-text != "" && root.create-name-text != "";
-                                    clicked => { root.create-requested(root.create-path-text, root.create-name-text); }
-                                }
+                            Button {
+                                text: "Create Database";
+                                enabled: !root.busy;
+                                clicked => { root.create-requested(); }
                             }
-                            Rectangle { height: 1px; background: Palette.border; }
-                            Text { text: "Open an existing database"; color: Palette.alternate-foreground; font-weight: 700; }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: "Bundle directory path";
-                                    text <=> root.open-path-text;
-                                    enabled: !root.busy;
-                                }
-                                Button {
-                                    text: "Open";
-                                    enabled: !root.busy && root.open-path-text != "";
-                                    clicked => { root.open-requested(root.open-path-text); }
-                                }
+                            Button {
+                                text: "Open Database";
+                                enabled: !root.busy;
+                                clicked => { root.open-requested(); }
                             }
-                            Rectangle { height: 1px; background: Palette.border; }
                             Button {
                                 text: "Use Scratch Database";
                                 enabled: !root.busy;
@@ -205,13 +882,11 @@ export component WorkspaceWindow inherits Window {
                     }
                     if root.recent-databases.length > 0: Rectangle {
                         border-radius: 5px;
-                        border-width: 1px;
-                        border-color: Palette.border;
-                        background: Palette.alternate-background;
+                        background: Theme.surface;
                         VerticalLayout {
                             padding: 16px;
                             spacing: 6px;
-                            Text { text: "Recent databases"; color: Palette.alternate-foreground; font-weight: 700; }
+                            Text { text: "Recent databases"; color: Theme.foreground-muted; font-weight: 700; }
                             for entry[index] in root.recent-databases: entry-scope := FocusScope {
                                 height: 44px;
                                 key-pressed(event) => {
@@ -223,7 +898,7 @@ export component WorkspaceWindow inherits Window {
                                 }
                                 Rectangle {
                                     border-radius: 3px;
-                                    background: entry-scope.has-focus ? Palette.selection-background : transparent;
+                                    background: entry-scope.has-focus ? Theme.selection-background : transparent;
                                     TouchArea {
                                         enabled: !root.busy;
                                         clicked => {
@@ -232,8 +907,8 @@ export component WorkspaceWindow inherits Window {
                                         }
                                         VerticalLayout {
                                             padding: 6px;
-                                            Text { text: entry.name; color: Palette.foreground; font-weight: 600; }
-                                            Text { text: entry.path; color: Palette.alternate-foreground; font-size: 11px; overflow: elide; }
+                                            Text { text: entry.name; color: Theme.foreground; font-weight: 600; }
+                                            Text { text: entry.path; color: Theme.foreground-muted; font-size: 11px; overflow: elide; }
                                         }
                                     }
                                 }
@@ -244,23 +919,177 @@ export component WorkspaceWindow inherits Window {
             }
         }
 
-        if root.has-database: Rectangle {
-            vertical-stretch: 1;
-            HorizontalLayout {
-                spacing: 8px;
+        if root.has-database: HorizontalLayout {
+            spacing: 8px;
+            // Which database is open stays visible here rather than in a
+            // dedicated header block, so the dock keeps its height.
+            Text {
+                horizontal-stretch: 1;
+                text: root.is-scratch ? "Scratch (temporary)" : root.display-name;
+                color: Theme.foreground-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.import-active && !root.import-frame.shown: Text {
+                text: root.import-summary-text;
+                color: Theme.foreground-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.import-active && !root.import-frame.shown: Button {
+                text: "Cancel import";
+                enabled: root.import-state-text != "Canceling";
+                clicked => { root.cancel-import-requested(); }
+            }
+            if !root.confirming-reset: Button {
+                text: "Reset layout…";
+                enabled: !root.busy;
+                clicked => { root.confirming-reset = true; }
+            }
+            if root.confirming-reset: Text {
+                text: "Reset to the default layout?";
+                color: Theme.foreground;
+                vertical-alignment: center;
+            }
+            if root.confirming-reset: Button {
+                text: "Reset";
+                enabled: !root.busy;
+                clicked => {
+                    root.confirming-reset = false;
+                    root.dock-reset-requested();
+                }
+            }
+            if root.confirming-reset: Button {
+                text: "Cancel";
+                clicked => { root.confirming-reset = false; }
+            }
+            Button {
+                text: "Close";
+                enabled: root.workspace-idle;
+                clicked => { root.close-requested(); }
+            }
+        }
 
-            if root.board-panel-visible: GameReviewPanel {
-                min-width: 620px;
-                preferred-width: 620px;
-                horizontal-stretch: 2;
-                vertical-stretch: 1;
+        // Always mounted: the drop preview reads this element's position, and an
+        // element inside an `if` cannot be named from the window's scope.
+        dock-stage := Rectangle {
+            visible: root.has-database;
+            vertical-stretch: root.has-database ? 1 : 0;
+            changed width => { root.dock-stage-resized(self.width, self.height); }
+            changed height => { root.dock-stage-resized(self.width, self.height); }
+            init => { root.dock-stage-resized(self.width, self.height); }
+
+            // Area frames draw the tab strips; each panel below exists once and
+            // is placed over the content area of whichever area shows it.
+            for area in root.dock-areas: DockAreaFrame {
+                x: area.x;
+                y: area.y;
+                width: area.width;
+                height: area.height;
+                tabs: area.tabs;
+                drag-active: root.drag-active;
+                drag-panel: root.drag-panel;
+                drag-x: root.drag-x;
+                drag-y: root.drag-y;
+                drag-enabled: root.dock-editable;
+                select(panel) => { root.dock-select-requested(panel); }
+                reorder(panel, delta) => { root.dock-reorder-requested(panel, delta); }
+                hide(panel) => { root.dock-hide-requested(panel); }
+                slot-reported(slot) => {
+                    root.tab-slot-area = area.path;
+                    root.tab-slot = slot;
+                }
+                drag-started(panel, title) => { root.begin-drag(panel, title); }
+                drag-moved(wx, wy) => { root.drag-x = wx; root.drag-y = wy; }
+                drag-dropped(wx, wy) => { root.finish-drag(); }
+                drag-aborted => { root.cancel-drag(); }
+            }
+
+            if root.has-database && root.games-frame.shown: GameBrowser {
+                x: root.games-frame.x;
+                y: root.games-frame.y;
+                width: root.games-frame.width;
+                height: root.games-frame.height;
+                games: root.game-rows;
+                total-count: root.game-total-count;
+                page-index: root.game-page-index;
+                has-previous-page: root.game-has-previous-page;
+                has-next-page: root.game-has-next-page;
+                busy: root.browser-busy;
+                active-game-title: root.game-active-title;
+                loading-title: root.game-loading-title;
+                selected-row <=> root.game-selected-row;
+                player-filter <=> root.game-player-filter;
+                result-filter <=> root.game-result-filter;
+                sort-column: root.game-sort-column;
+                sort-ascending: root.game-sort-ascending;
+                column-widths: root.game-column-widths;
+                filters-changed(player, result) => { root.game-filters-changed(player, result); }
+                page-requested(page) => { root.game-page-requested(page); }
+                select-row(row) => { root.game-selected(row); }
+                move-selection(delta) => { root.game-move-selection(delta); }
+                activate-selected() => { root.game-activate-requested(); }
+                sort-requested(column, ascending) => { root.game-sort-requested(column, ascending); }
+                column-resized(column, width) => { root.game-column-resized(column, width); }
+            }
+
+            if root.has-database && root.explorer-frame.shown: PositionSearchPanel {
+                x: root.explorer-frame.x;
+                y: root.explorer-frame.y;
+                width: root.explorer-frame.width;
+                height: root.explorer-frame.height;
+                has-database: root.has-database;
+                matches: root.search-matches;
+                total-matches: root.search-total-matches;
+                page-index: root.search-page-index;
+                has-previous-page: root.search-has-previous-page;
+                has-next-page: root.search-has-next-page;
+                continuations: root.search-continuations;
+                total-games: root.search-total-games;
+                active-filter-summary: root.search-active-filter-summary;
+                searching: root.search-searching;
+                search-progress: root.search-progress;
+                search-progress-label: root.search-progress-label;
+                auto-search: root.search-auto-search;
+                interaction-enabled: root.search-interaction-enabled;
+                search-requested() => { root.search-requested(); }
+                auto-search-toggled(enabled) => { root.search-auto-search-toggled(enabled); }
+                match-activated(row) => { root.search-match-activated(row); }
+                page-requested(page) => { root.search-page-requested(page); }
+            }
+
+            if root.has-database && root.board-frame.shown: DockBoardPanel {
+                x: root.board-frame.x;
+                y: root.board-frame.y;
+                width: root.board-frame.width;
+                height: root.board-frame.height;
                 board-loaded: root.board-loaded;
+                white-name: root.board-white-name;
+                black-name: root.board-black-name;
+                event-name: root.board-event-name;
+                date: root.board-date;
+                result: root.board-result;
+                loading-title: root.game-loading-title;
                 load-serial: root.board-load-serial;
                 focused-serial: root.board-focused-serial;
                 load-focused(serial) => { root.board-focused-serial = serial; }
                 square-pieces: root.board-square-pieces;
                 square-highlights: root.board-square-highlights;
                 flipped: root.board-flipped;
+                interaction-enabled: root.board-interaction-enabled;
+                square-activated(file, rank) => { root.board-square-activated(file, rank); }
+                navigate-first() => { root.board-navigate-first(); }
+                navigate-previous() => { root.board-navigate-previous(); }
+                navigate-next() => { root.board-navigate-next(); }
+                navigate-last() => { root.board-navigate-last(); }
+                orientation-toggled() => { root.board-orientation-toggled(); }
+            }
+
+            if root.has-database && root.notation-frame.shown: NotationPanel {
+                x: root.notation-frame.x;
+                y: root.notation-frame.y;
+                width: root.notation-frame.width;
+                height: root.notation-frame.height;
                 white-name: root.board-white-name;
                 black-name: root.board-black-name;
                 event-name: root.board-event-name;
@@ -269,145 +1098,105 @@ export component WorkspaceWindow inherits Window {
                 san-moves: root.board-san-moves;
                 current-ply: root.board-current-ply;
                 interaction-enabled: root.board-interaction-enabled;
-                square-activated(file, rank) => { root.board-square-activated(file, rank); }
-                notation-below: root.notation-below;
                 ply-activated(ply) => { root.board-ply-activated(ply); }
                 navigate-first() => { root.board-navigate-first(); }
                 navigate-previous() => { root.board-navigate-previous(); }
                 navigate-next() => { root.board-navigate-next(); }
                 navigate-last() => { root.board-navigate-last(); }
-                orientation-toggled() => { root.board-orientation-toggled(); }
-                panel-visibility-toggled() => { root.board-panel-visibility-toggled(); }
-                notation-layout-toggled() => { root.notation-layout-toggled(); }
             }
 
-            VerticalLayout {
-                min-width: 360px;
-                preferred-width: 360px;
-                horizontal-stretch: 1;
-                vertical-stretch: 1;
-                spacing: StyleMetrics.layout-spacing;
+            if root.has-database && root.engine-frame.shown: EngineAnalysisPanel {
+                x: root.engine-frame.x;
+                y: root.engine-frame.y;
+                width: root.engine-frame.width;
+                height: root.engine-frame.height;
+            }
 
-                HorizontalLayout {
+            if root.has-database && root.import-frame.shown: Rectangle {
+                x: root.import-frame.x;
+                y: root.import-frame.y;
+                width: root.import-frame.width;
+                height: root.import-frame.height;
+                background: Theme.background;
+                VerticalLayout {
+                    padding: StyleMetrics.layout-padding;
                     spacing: StyleMetrics.layout-spacing;
-                    Button {
-                        text: "Games";
-                        checked: root.sidebar-tab == 0;
-                        clicked => { root.sidebar-tab = 0; }
-                    }
-                    Button {
-                        text: "Explorer";
-                        checked: root.sidebar-tab == 1;
-                        clicked => { root.sidebar-tab = 1; }
-                    }
-                    if !root.board-panel-visible: Button {
-                        text: "Show Board";
-                        clicked => { root.board-panel-visibility-toggled(); }
-                    }
-                    // Which database is open stays visible here rather than in a
-                    // dedicated header block, so the sidebar keeps its height.
-                    Text {
-                        horizontal-stretch: 1;
-                        text: root.is-scratch ? "Scratch (temporary)" : root.display-name;
-                        color: Palette.alternate-foreground;
-                        vertical-alignment: center;
-                        horizontal-alignment: right;
-                        overflow: elide;
-                    }
-                    Button {
-                        text: "Close";
-                        enabled: root.workspace-idle;
-                        clicked => { root.close-requested(); }
-                    }
-                }
-
-                if root.sidebar-tab == 0: GameBrowser {
-                    vertical-stretch: 1;
-                    games: root.game-rows;
-                    total-count: root.game-total-count;
-                    page-index: root.game-page-index;
-                    has-previous-page: root.game-has-previous-page;
-                    has-next-page: root.game-has-next-page;
-                    busy: root.browser-busy;
-                    active-game-title: root.game-active-title;
-                    selected-row <=> root.game-selected-row;
-                    player-filter <=> root.game-player-filter;
-                    result-filter <=> root.game-result-filter;
-                    sort-column: root.game-sort-column;
-                    sort-ascending: root.game-sort-ascending;
-                    column-widths: root.game-column-widths;
-                    filters-changed(player, result) => { root.game-filters-changed(player, result); }
-                    page-requested(page) => { root.game-page-requested(page); }
-                    select-row(row) => { root.game-selected(row); }
-                    move-selection(delta) => { root.game-move-selection(delta); }
-                    activate-selected() => { root.game-activate-requested(); }
-                    sort-requested(column, ascending) => { root.game-sort-requested(column, ascending); }
-                    column-resized(column, width) => { root.game-column-resized(column, width); }
-                }
-
-                if root.sidebar-tab == 1: PositionSearchPanel {
-                    vertical-stretch: 1;
-                    has-database: root.has-database;
-                    matches: root.search-matches;
-                    total-matches: root.search-total-matches;
-                    page-index: root.search-page-index;
-                    has-previous-page: root.search-has-previous-page;
-                    has-next-page: root.search-has-next-page;
-                    continuations: root.search-continuations;
-                    total-games: root.search-total-games;
-                    active-filter-summary: root.search-active-filter-summary;
-                    searching: root.search-searching;
-                    auto-search: root.search-auto-search;
-                    interaction-enabled: root.search-interaction-enabled;
-                    search-requested() => { root.search-requested(); }
-                    auto-search-toggled(enabled) => { root.search-auto-search-toggled(enabled); }
-                    match-activated(row) => { root.search-match-activated(row); }
-                    page-requested(page) => { root.search-page-requested(page); }
-                }
-
-                Rectangle {
-                    // Height follows the contained rows so a longer status
-                    // line or a scaled font is not clipped by a fixed value.
-                    vertical-stretch: 0;
-                    background: Palette.background;
-                    VerticalLayout {
-                        padding: StyleMetrics.layout-padding;
-                        spacing: StyleMetrics.layout-spacing;
-                        if !root.import-active: HorizontalLayout {
-                            spacing: 8px;
-                            LineEdit {
-                                horizontal-stretch: 1;
-                                placeholder-text: "PGN file path";
-                                text <=> root.import-path-text;
-                                enabled: !root.busy && !root.browser-busy && !root.search-busy;
-                            }
-                            Button {
-                                text: "Import PGN";
-                                enabled: !root.busy && !root.browser-busy && !root.search-busy && root.import-path-text != "";
-                                clicked => { root.import-requested(root.import-path-text); }
-                            }
+                    alignment: start;
+                    if !root.import-active: HorizontalLayout {
+                        Button {
+                            horizontal-stretch: 1;
+                            text: "Import PGN";
+                            enabled: root.workspace-idle;
+                            clicked => { root.import-requested(); }
                         }
-                        if root.import-status-visible: HorizontalLayout {
-                            spacing: 8px;
-                            Text {
-                                text: root.import-state-text
-                                    + (root.import-active && root.import-phase-text != "" ? " · " + root.import-phase-text : "")
-                                    + " · " + root.import-processed + " / " + root.import-total + " processed · "
-                                    + root.import-committed + " committed · " + root.import-skipped + " skipped · "
-                                    + root.import-errors + " errors";
-                                color: Palette.alternate-foreground;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                            if root.import-active: Button {
-                                text: "Cancel";
-                                enabled: root.import-state-text != "Canceling";
-                                clicked => { root.cancel-import-requested(); }
-                            }
+                    }
+                    if root.import-status-visible: HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.import-summary-text;
+                            color: Theme.foreground-muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.import-active: Button {
+                            text: "Cancel";
+                            enabled: root.import-state-text != "Canceling";
+                            clicked => { root.cancel-import-requested(); }
                         }
                     }
                 }
             }
+
+            // Resize handles over the gaps between areas; hidden while a panel
+            // is being dragged so they cannot compete with the drop preview.
+            for split in root.dock-splits: DockSplitter {
+                visible: !root.drag-active;
+                enabled: !root.drag-active;
+                vertical: split.vertical;
+                x: split.vertical ? split.x + (split.width - root.splitter-hit) / 2 : split.x;
+                y: split.vertical ? split.y : split.y + (split.height - root.splitter-hit) / 2;
+                width: split.vertical ? root.splitter-hit : split.width;
+                height: split.vertical ? split.height : root.splitter-hit;
+                value: split.first-extent;
+                minimum: split.minimum;
+                maximum: split.maximum;
+                grow-sign: 1;
+                label: split.vertical ? "Resize the panels on either side of this bar" : "Resize the panels above and below this bar";
+                resized(size) => { root.dock-resize-requested(split.path, size); }
+                finished => { root.dock-resize-finished(); }
+                reset-requested => {
+                    root.dock-resize-requested(split.path, split.available-extent / 2);
+                    root.dock-resize-finished();
+                }
+            }
+
+            // Drawn above the panels so the preview stays visible; none of
+            // these elements handle pointer events.
+            if root.drag-active: Rectangle {
+                if root.drop-preview.valid: DockDropPreviewBox {
+                    x: root.drop-preview.x;
+                    y: root.drop-preview.y;
+                    width: root.drop-preview.width;
+                    height: root.drop-preview.height;
+                    prompt: root.drop-prompt(root.drop-preview, root.drag-title);
+                }
+                Rectangle {
+                    x: root.stage-px + 14px;
+                    y: root.stage-py + 10px;
+                    width: ghost-label.preferred-width + 24px;
+                    height: 30px;
+                    border-radius: 4px;
+                    background: Theme.selection-background;
+                    opacity: 0.92;
+                    ghost-label := Text {
+                        text: root.drag-title;
+                        color: Theme.selection-foreground;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
             }
         }
 
@@ -417,7 +1206,7 @@ export component WorkspaceWindow inherits Window {
             vertical-stretch: 0;
             min-height: 30px;
             border-radius: 3px;
-            background: root.merged-error-text != "" ? Palette.selection-background : transparent;
+            background: root.merged-error-text != "" ? Theme.selection-background : transparent;
             HorizontalLayout {
                 padding-left: 9px;
                 padding-right: 9px;
@@ -425,7 +1214,7 @@ export component WorkspaceWindow inherits Window {
                 Text {
                     horizontal-stretch: 1;
                     text: root.merged-error-text != "" ? root.merged-error-text : (root.busy ? "Working…" : "");
-                    color: root.merged-error-text != "" ? Palette.selection-foreground : Palette.accent-foreground;
+                    color: root.merged-error-text != "" ? Theme.selection-foreground : Theme.foreground-muted;
                     wrap: word-wrap;
                     vertical-alignment: center;
                 }

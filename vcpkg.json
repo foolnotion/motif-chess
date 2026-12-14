@@ -22,6 +22,9 @@
       "name": "pgnlib"
     },
     {
+      "name": "nativefiledialog-extended"
+    },
+    {
       "name": "xxhash"
     }
   ],

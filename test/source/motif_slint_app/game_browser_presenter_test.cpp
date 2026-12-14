@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <iterator>
 #include <string>
 #include <utility>
 
@@ -374,7 +376,7 @@ TEST_CASE("game_browser_presenter: external activation loads by id independent o
     REQUIRE(presenter.apply_query(std::move(*page)).value_or(false));
     REQUIRE(presenter.select_game(0).has_value());
 
-    auto request = presenter.prepare_external_activation(*external_id);
+    auto request = presenter.prepare_external_activation(*external_id, "");
     REQUIRE(request.has_value());
     auto loaded = presenter.execute_activation(*request);
     REQUIRE(loaded.has_value());
@@ -390,4 +392,79 @@ TEST_CASE("game_browser_presenter: external activation loads by id independent o
     } else {
         FAIL("external activation must select its game row");
     }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- Catch2 assertions expand to control flow.
+TEST_CASE("game_browser_presenter: loading names the game until activation completes", "[motif-slint-app]")
+{
+    auto database = motif::db::database_manager::create_scratch();
+    REQUIRE(database.has_value());
+    REQUIRE(database->insert_game(make_game("Alice", "Bob")).has_value());
+    auto const outside_id = database->insert_game(make_game("Carol", "Dana"));
+    REQUIRE(outside_id.has_value());
+    auto presenter = motif::slint_app::game_browser_presenter {*database};
+
+    auto query = presenter.prepare_initial_load();
+    REQUIRE(query.has_value());
+    REQUIRE(load(presenter, *query).value_or(false));
+    REQUIRE(presenter.state().games.size() == 2);
+    CHECK_FALSE(presenter.state().loading);
+
+    auto const alice_row = std::ranges::find(presenter.state().games, std::string {"Alice"}, &motif::db::game_list_entry::white);
+    REQUIRE(alice_row != presenter.state().games.end());
+    REQUIRE(presenter.select_game(static_cast<std::size_t>(std::distance(presenter.state().games.begin(), alice_row))).has_value());
+    auto activation = presenter.prepare_activation();
+    REQUIRE(activation.has_value());
+    CHECK(presenter.state().loading);
+    CHECK(presenter.state().loading_title == "Alice – Bob");
+    CHECK_FALSE(presenter.state().active_game.has_value());
+
+    auto loaded = presenter.execute_activation(*activation);
+    REQUIRE(loaded.has_value());
+    REQUIRE(presenter.apply_activation(std::move(*loaded)).value_or(false));
+    CHECK_FALSE(presenter.state().loading);
+    CHECK(presenter.state().loading_title.empty());
+
+    // A game that is not in the browser's rows is named by the caller's fallback.
+    auto external = presenter.prepare_external_activation(motif::db::game_id {outside_id->value + 1000}, "Fallback – Name");
+    REQUIRE(external.has_value());
+    CHECK(presenter.state().loading);
+    CHECK(presenter.state().loading_title == "Fallback – Name");
+    auto external_error = presenter.apply_activation_error(
+        external->generation,
+        motif::slint_app::browser_error {.code = motif::slint_app::error_code::database_failure, .message = "load failed"});
+    REQUIRE(external_error.value_or(false));
+    CHECK_FALSE(presenter.state().loading);
+    CHECK(presenter.state().loading_title.empty());
+}
+
+TEST_CASE("game_browser_presenter: a failed activation stops advertising the previously loaded game", "[motif-slint-app]")
+{
+    auto database = motif::db::database_manager::create_scratch();
+    REQUIRE(database.has_value());
+    REQUIRE(database->insert_game(make_game("Alice", "Bob")).has_value());
+    auto presenter = motif::slint_app::game_browser_presenter {*database};
+
+    auto query = presenter.prepare_initial_load();
+    REQUIRE(query.has_value());
+    REQUIRE(load(presenter, *query).value_or(false));
+    REQUIRE(presenter.select_game(0).has_value());
+    auto first = presenter.prepare_activation();
+    REQUIRE(first.has_value());
+    auto loaded = presenter.execute_activation(*first);
+    REQUIRE(loaded.has_value());
+    REQUIRE(presenter.apply_activation(std::move(*loaded)).value_or(false));
+    REQUIRE(presenter.state().active_game.has_value());
+
+    auto second = presenter.prepare_activation();
+    REQUIRE(second.has_value());
+    // The previous game stays active while the new one loads.
+    CHECK(presenter.state().active_game.has_value());
+    auto failed = presenter.apply_activation_error(
+        second->generation,
+        motif::slint_app::browser_error {.code = motif::slint_app::error_code::database_failure, .message = "load failed"});
+    REQUIRE(failed.value_or(false));
+    CHECK_FALSE(presenter.state().active_game.has_value());
+    CHECK(presenter.state().active_game_id == motif::db::game_id {});
+    CHECK(presenter.state().error_text == "load failed");
 }

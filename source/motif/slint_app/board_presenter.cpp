@@ -212,7 +212,11 @@ void board_presenter::refresh_navigation(bool const refresh_move_list)
 void board_presenter::reset_game_state(std::uint64_t const generation, bool const panel_visible) noexcept
 {
     state_ = board_state {};
-    state_.square_pieces.assign(board_dimension * board_dimension, std::string {});
+    // With no game loaded the board shows the standard starting position so
+    // the panel is meaningful. `loaded` stays false, and the game identity,
+    // names, and move list stay empty, so nothing implies a selected game.
+    state_.fen = navigator_.current_fen();
+    state_.square_pieces = squares_from_fen(state_.fen);
     state_.square_highlights.assign(board_dimension * board_dimension, square_highlight::none);
     state_.current_hash = navigator_.current_hash();
     state_.load_generation = generation;

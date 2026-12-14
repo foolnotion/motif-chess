@@ -1,4 +1,5 @@
-import { Button, Palette, StyleMetrics } from "std-widgets.slint";
+import { Button, ProgressIndicator, StyleMetrics } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 
 export struct BoardSquare {
     file: int,
@@ -49,10 +50,10 @@ export component BoardPanel inherits Rectangle {
     }
     pure function highlight-overlay(h: SquareHighlight) -> color {
         if (h == SquareHighlight.selected) {
-            return #4fc3f766;
+            return Theme.highlight-selected;
         }
         if (h == SquareHighlight.last-move-from || h == SquareHighlight.last-move-to) {
-            return #d4bc7855;
+            return Theme.highlight-last-move;
         }
         return transparent;
     }
@@ -73,7 +74,7 @@ export component BoardPanel inherits Rectangle {
     horizontal-stretch: 1;
     vertical-stretch: 1;
 
-    background: Palette.background;
+    background: Theme.background;
 
     board-scope := FocusScope {
         x: (root.width - root.extent) / 2;
@@ -138,7 +139,7 @@ export component BoardPanel inherits Rectangle {
                     vertical-alignment: center;
                     horizontal-alignment: center;
                     font-size: 10px;
-                    color: Palette.alternate-foreground;
+                    color: Theme.foreground-muted;
                     text: root.display-rank(row) + 1;
                 }
                 for col in 8: sq := Rectangle {
@@ -148,20 +149,20 @@ export component BoardPanel inherits Rectangle {
                     property <SquareHighlight> highlight: root.square-highlights.length > sq.idx ? root.square-highlights[sq.idx] : SquareHighlight.none;
                     width: root.square-size;
                     height: root.square-size;
-                    background: Math.mod(sq.file + sq.rank, 2) == 0 ? #b58863 : #f0d9b5;
+                    background: Math.mod(sq.file + sq.rank, 2) == 0 ? Theme.square-dark : Theme.square-light;
                     Rectangle {
                         background: root.highlight-overlay(sq.highlight);
                     }
                     if board-scope.has-focus && board-scope.focused-file == sq.file && board-scope.focused-rank == sq.rank: Rectangle {
                         border-width: 3px;
-                        border-color: Palette.selection-foreground;
+                        border-color: Theme.selection-border;
                         background: transparent;
                     }
                     if sq.highlight == SquareHighlight.legal-target: Rectangle {
                         width: root.square-size * 0.3;
                         height: root.square-size * 0.3;
                         border-radius: root.square-size * 0.15;
-                        background: #4fc3f7aa;
+                        background: Theme.highlight-legal-target;
                     }
                     ChessPiece {
                         code: root.square-pieces.length > sq.idx ? root.square-pieces[sq.idx] : "";
@@ -186,7 +187,7 @@ export component BoardPanel inherits Rectangle {
                     width: root.square-size;
                     horizontal-alignment: center;
                     font-size: 10px;
-                    color: Palette.alternate-foreground;
+                    color: Theme.foreground-muted;
                     text: string-from-char-code(97 + root.display-file(col));
                 }
             }
@@ -220,6 +221,13 @@ export component NotationPanel inherits Rectangle {
     in property <int> current-ply;
     in property <bool> interaction-enabled: true;
     callback ply-activated(int);
+    // Navigation keys are handled by the focused move token itself: the
+    // standalone dock panel has no parent scope to receive them, and a
+    // click on a move leaves focus on that token.
+    callback navigate-first();
+    callback navigate-previous();
+    callback navigate-next();
+    callback navigate-last();
 
     property <int> units-per-row: 6;
     property <int> unit-count: root.san-moves.length;
@@ -228,7 +236,7 @@ export component NotationPanel inherits Rectangle {
     // and would hide the final partial row of moves.
     property <int> row-count: (root.unit-count + root.units-per-row - 1) / root.units-per-row;
 
-    background: Palette.background;
+    background: Theme.background;
 
     VerticalLayout {
         padding: 10px;
@@ -236,15 +244,15 @@ export component NotationPanel inherits Rectangle {
 
         if root.white-name != "" || root.black-name != "": Text {
             text: root.white-name + " – " + root.black-name;
-            color: Palette.foreground;
-            font-size: 15px;
+            color: Theme.foreground;
+            font-size: Theme.font-size-body;
             font-weight: 700;
             wrap: word-wrap;
         }
         if root.event-name != "" || root.date != "": Text {
             text: root.event-name != "" && root.date != "" ? root.event-name + " · " + root.date : root.event-name + root.date;
-            color: Palette.alternate-foreground;
-            font-size: 11px;
+            color: Theme.foreground-muted;
+            font-size: Theme.font-size-caption;
             wrap: word-wrap;
         }
 
@@ -265,8 +273,8 @@ export component NotationPanel inherits Rectangle {
                             spacing: 2px;
                             if Math.mod(cell.idx, 2) == 0: Text {
                                 text: Math.floor(cell.idx / 2) + 1 + ".";
-                                color: Palette.alternate-foreground;
-                                font-size: 13px;
+                                color: Theme.foreground-muted;
+                                font-size: Theme.font-size-body;
                                 vertical-alignment: center;
                             }
                             move-scope := FocusScope {
@@ -281,8 +289,27 @@ export component NotationPanel inherits Rectangle {
                                 width: move-text.preferred-width + 8px;
                                 height: move-text.preferred-height;
                                 key-pressed(event) => {
-                                    if (root.interaction-enabled && (event.text == "\n" || event.text == " ")) {
+                                    if (!root.interaction-enabled) {
+                                        return reject;
+                                    }
+                                    if (event.text == "\n" || event.text == " ") {
                                         root.ply-activated(cell.idx + 1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.LeftArrow) {
+                                        root.navigate-previous();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.RightArrow) {
+                                        root.navigate-next();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Home) {
+                                        root.navigate-first();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.End) {
+                                        root.navigate-last();
                                         return accept;
                                     }
                                     return reject;
@@ -291,9 +318,9 @@ export component NotationPanel inherits Rectangle {
                                     x: 4px;
                                     height: parent.height;
                                     text: cell.idx < root.san-moves.length ? root.san-moves[cell.idx] : "";
-                                    color: cell.idx + 1 == root.current-ply ? Palette.accent-background : Palette.foreground;
+                                    color: cell.idx + 1 == root.current-ply ? Theme.accent : Theme.foreground;
                                     font-weight: cell.idx + 1 == root.current-ply ? 700 : 400;
-                                    font-size: 13px;
+                                    font-size: Theme.font-size-body;
                                     vertical-alignment: center;
                                 }
                                 TouchArea {
@@ -309,9 +336,9 @@ export component NotationPanel inherits Rectangle {
                     }
                 if root.result != "": Text {
                     text: root.result;
-                    color: Palette.alternate-foreground;
+                    color: Theme.foreground-muted;
                     font-weight: 700;
-                    font-size: 13px;
+                    font-size: Theme.font-size-body;
                 }
             }
         }
@@ -324,10 +351,14 @@ component ReplayIconButton inherits Rectangle {
     in property <string> icon-path;
     callback clicked();
 
-    min-width: control-button.preferred-width;
-    min-height: control-button.preferred-height;
-    preferred-width: control-button.preferred-width;
-    preferred-height: control-button.preferred-height;
+    // Fixed compact size: the control row centers its buttons instead of
+    // stretching them across the whole dock width.
+    min-width: 36px;
+    max-width: 36px;
+    preferred-width: 36px;
+    min-height: 30px;
+    max-height: 30px;
+    preferred-height: 30px;
 
     control-button := Button {
         width: parent.width;
@@ -345,7 +376,60 @@ component ReplayIconButton inherits Rectangle {
         viewbox-width: 24;
         viewbox-height: 24;
         commands: root.icon-path;
-        fill: root.enabled ? Palette.foreground : Palette.alternate-foreground;
+        fill: root.enabled ? Theme.foreground : Theme.foreground-muted;
+    }
+}
+
+// Names the game currently on the board, or the game being opened. Shown
+// whichever panel or list triggered the load, so the board always says what
+// it is displaying. Fixed height: the board below must not shift when the
+// text changes.
+component GameIdentityHeader inherits Rectangle {
+    in property <bool> loaded;
+    in property <string> white-name;
+    in property <string> black-name;
+    in property <string> event-name;
+    in property <string> date;
+    in property <string> result;
+    in property <string> loading-title;
+
+    property <bool> loading: root.loading-title != "";
+    property <string> event-line: root.event-name != "" && root.date != "" ? root.event-name + " · " + root.date : root.event-name + root.date;
+
+    height: 40px;
+    background: Theme.surface;
+    accessible-role: text;
+    accessible-label: root.loading ? root.loading-title
+        : (root.loaded ? "Loaded game: " + root.white-name + " versus " + root.black-name + " " + root.result : "No game loaded");
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        alignment: center;
+        Text {
+            text: root.loading ? root.loading-title
+                : (root.loaded ? root.white-name + " – " + root.black-name + (root.result != "" ? "  " + root.result : "") : "No game loaded");
+            color: root.loading ? Theme.accent : (root.loaded ? Theme.foreground : Theme.foreground-muted);
+            font-size: Theme.font-size-body;
+            font-weight: root.loaded || root.loading ? 700 : 400;
+            overflow: elide;
+        }
+        Text {
+            text: root.loading ? "" : (root.loaded ? root.event-line : "Choose a game in Games or Matching Games to open it");
+            color: Theme.foreground-muted;
+            font-size: Theme.font-size-caption;
+            overflow: elide;
+        }
+    }
+
+    if root.loading: ProgressIndicator {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        height: 3px;
+        indeterminate: true;
     }
 }
 
@@ -364,10 +448,13 @@ component BoardAndControls inherits Rectangle {
     callback orientation-toggled();
 
     VerticalLayout {
+        width: parent.width;
+        height: parent.height;
         horizontal-stretch: 1;
         vertical-stretch: 1;
         spacing: StyleMetrics.layout-spacing;
         BoardPanel {
+            max-height: max(220px, root.height - 48px);
             vertical-stretch: 1;
             square-pieces: root.square-pieces;
             board-loaded: root.board-loaded;
@@ -377,6 +464,8 @@ component BoardAndControls inherits Rectangle {
             square-activated(file, rank) => { root.square-activated(file, rank); }
         }
         HorizontalLayout {
+            vertical-stretch: 0;
+            alignment: center;
             spacing: StyleMetrics.layout-spacing;
             ReplayIconButton { label: "First move"; icon-path: "M5 5 L7 5 L7 19 L5 19 Z M19 5 L9 12 L19 19 Z"; enabled: root.board-loaded && root.interaction-enabled; clicked => { root.navigate-first(); } }
             ReplayIconButton { label: "Previous move"; icon-path: "M17 5 L7 12 L17 19 Z"; enabled: root.board-loaded && root.interaction-enabled; clicked => { root.navigate-previous(); } }
@@ -427,7 +516,7 @@ export component GameReviewPanel inherits Rectangle {
         }
     }
 
-    background: Palette.background;
+    background: Theme.background;
 
     VerticalLayout {
         padding: StyleMetrics.layout-padding;
@@ -438,7 +527,7 @@ export component GameReviewPanel inherits Rectangle {
             Text {
                 horizontal-stretch: 1;
                 text: "Board & Notation";
-                color: Palette.alternate-foreground;
+                color: Theme.foreground-muted;
                 font-weight: 700;
                 vertical-alignment: center;
             }
@@ -539,6 +628,10 @@ export component GameReviewPanel inherits Rectangle {
                     current-ply: root.current-ply;
                     interaction-enabled: root.interaction-enabled;
                     ply-activated(ply) => { keyboard-scope.focus(); root.ply-activated(ply); }
+                    navigate-first() => { root.navigate-first(); }
+                    navigate-previous() => { root.navigate-previous(); }
+                    navigate-next() => { root.navigate-next(); }
+                    navigate-last() => { root.navigate-last(); }
                 }
             }
             if !root.notation-below: Rectangle {
@@ -573,8 +666,129 @@ export component GameReviewPanel inherits Rectangle {
                     current-ply: root.current-ply;
                     interaction-enabled: root.interaction-enabled;
                     ply-activated(ply) => { keyboard-scope.focus(); root.ply-activated(ply); }
+                    navigate-first() => { root.navigate-first(); }
+                    navigate-previous() => { root.navigate-previous(); }
+                    navigate-next() => { root.navigate-next(); }
+                    navigate-last() => { root.navigate-last(); }
                 }
             }
+        }
+    }
+}
+
+// Standalone dock panel: the board and replay controls without notation or
+// the Hide/layout header. Keeps GameReviewPanel's keyboard navigation
+// (Left/Right/Home/End) and once-per-load autofocus semantics.
+export component DockBoardPanel inherits Rectangle {
+    in property <bool> board-loaded;
+    in property <[string]> square-pieces;
+    in property <[SquareHighlight]> square-highlights;
+    in property <bool> flipped;
+    in property <bool> interaction-enabled: true;
+    in property <string> white-name;
+    in property <string> black-name;
+    in property <string> event-name;
+    in property <string> date;
+    in property <string> result;
+    // Non-empty while a game is being opened (e.g. "Loading A – B…").
+    in property <string> loading-title;
+    // Incremented by the host after a game load completes. The serial avoids
+    // reclaiming focus when unrelated asynchronous work re-enables input.
+    in property <int> load-serial: 0;
+    in property <int> focused-serial: 0;
+    callback load-focused(int);
+
+    callback square-activated(int, int);
+    callback navigate-first();
+    callback navigate-previous();
+    callback navigate-next();
+    callback navigate-last();
+    callback orientation-toggled();
+
+    changed load-serial => { dock-keyboard-scope.focus-pending = true; }
+    init => {
+        if (root.load-serial != root.focused-serial) {
+            dock-keyboard-scope.focus-pending = true;
+        }
+    }
+
+    background: Theme.background;
+    min-width: 220px;
+    min-height: 300px;
+    preferred-width: 480px;
+    preferred-height: 580px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+
+    dock-keyboard-scope := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        // Move focus into the board once per completed game load. Do not key
+        // this on interaction-enabled alone: it toggles around asynchronous
+        // browser and search work while users may be typing.
+        property <bool> focus-pending: false;
+        property <bool> can-auto-focus: self.focus-pending && root.board-loaded && root.interaction-enabled;
+        changed can-auto-focus => {
+            if (self.can-auto-focus) {
+                self.focus-pending = false;
+                self.focus();
+                root.load-focused(root.load-serial);
+            }
+        }
+        key-pressed(event) => {
+            if (!root.interaction-enabled) {
+                return reject;
+            }
+            if (event.text == Key.LeftArrow) {
+                root.navigate-previous();
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                root.navigate-next();
+                return accept;
+            }
+            if (event.text == Key.Home) {
+                root.navigate-first();
+                return accept;
+            }
+            if (event.text == Key.End) {
+                root.navigate-last();
+                return accept;
+            }
+            return reject;
+        }
+
+        GameIdentityHeader {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            loaded: root.board-loaded;
+            white-name: root.white-name;
+            black-name: root.black-name;
+            event-name: root.event-name;
+            date: root.date;
+            result: root.result;
+            loading-title: root.loading-title;
+        }
+
+        BoardAndControls {
+            x: 0px;
+            y: 40px;
+            width: parent.width;
+            height: parent.height - 40px;
+            board-loaded: root.board-loaded;
+            square-pieces: root.square-pieces;
+            square-highlights: root.square-highlights;
+            flipped: root.flipped;
+            interaction-enabled: root.interaction-enabled;
+            square-activated(file, rank) => { dock-keyboard-scope.focus(); root.square-activated(file, rank); }
+            navigate-first() => { dock-keyboard-scope.focus(); root.navigate-first(); }
+            navigate-previous() => { dock-keyboard-scope.focus(); root.navigate-previous(); }
+            navigate-next() => { dock-keyboard-scope.focus(); root.navigate-next(); }
+            navigate-last() => { dock-keyboard-scope.focus(); root.navigate-last(); }
+            orientation-toggled() => { root.orientation-toggled(); }
         }
     }
 }
